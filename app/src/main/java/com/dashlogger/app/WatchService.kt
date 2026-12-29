@@ -9,7 +9,7 @@ import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
-/** Reads the Dasher app's screen. It never taps, types, takes screenshots or records typed text. */
+/** Reads the Dasher app's screen and can show a small label over it. It never taps, types, takes screenshots or records typed text. */
 class WatchService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
@@ -17,6 +17,23 @@ class WatchService : AccessibilityService() {
     private val presence = Presence()
     private lateinit var tracker: Tracker
     private var queuedFor = 0L
+    private var ready = false
+    private val overlay by lazy { Overlay(this) }
+    private var previewUntil = 0L
+    private val glance by lazy {
+        val start = prefs.getLong(SHIFT_START, 0)
+        Glance(if (start == 0L) null else Shift(start, prefs.getInt(SHIFT_CENTS, 0), prefs.getLong(SHIFT_SEEN, 0))) {
+            prefs.edit().putLong(SHIFT_START, it.startMs).putInt(SHIFT_CENTS, it.cents).putLong(SHIFT_SEEN, it.seenMs).apply()
+        }
+    }
+    /** While the label is up, checks every second that Dasher is still in front. */
+    private val lookout = object : Runnable {
+        override fun run() {
+            if (!overlay.showing) return
+            val now = System.currentTimeMillis()
+            if (now >= previewUntil && !dasherInFront()) { glance.frame(now, emptyList()); overlay.hide() } else handler.postDelayed(this, LOOKOUT_MS)
+        }
+    }
     private var lastAlive = 0L
     private var lastRead = 0L
     private var lastNotice = ""
@@ -40,15 +57,17 @@ class WatchService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        running = this
         val now = System.currentTimeMillis()
         val before = prefs.getLong(LAST_ALIVE, 0)
         store.health(now, "logger_on", "logger=${version(packageName)} dasher=${version(DASHER)} " +
             "android=${android.os.Build.VERSION.SDK_INT} last_alive_ms=$before")
         store.catchUp()
+        // Pick up any delivery already underway before reading the screen.
+        store.underway { stops, people, offers -> handler.post { tracker.resume(stops, people, offers); glance.resume(stops.any { it.kind == "pickup" && it.arrivedMs != null }); ready = true; schedule(SETTLE_MS) } }
         handler.removeCallbacks(alive)
         lastAlive = 0
         alive.run()
-        schedule(SETTLE_MS)
     }
 
     private fun version(pkg: String): String =
@@ -81,6 +100,7 @@ class WatchService : AccessibilityService() {
         val src = event.source
         val typed = src?.isEditable == true || event.className?.contains("EditText") == true
         val label = if (typed) null else event.text?.joinToString(" ")?.ifBlank { null } ?: src?.text?.toString()
+        if (label != null) { glance.click(label); if (label == "Arrived at store") overlay.hide() }
         tracker.click(System.currentTimeMillis(), Node(
             src?.let { shortId(it) }, label, event.contentDescription?.toString(), event.className?.toString(),
         ))
@@ -96,6 +116,7 @@ class WatchService : AccessibilityService() {
     }
 
     private fun capture() {
+        if (!ready) return
         val now = System.currentTimeMillis()
         try {
             tracker.everything = prefs.getBoolean(EVERYTHING, false)
@@ -108,11 +129,47 @@ class WatchService : AccessibilityService() {
                 prefs.edit().putLong(LAST_SEEN, now).apply()
             }
             tracker.frame(now, nodes)
+            label(now, nodes)
         } catch (e: Exception) {
             android.util.Log.e("DashLogger", "read failed", e)
             store.health(now, "read_failed", e.toString().take(200))
+            overlay.hide()
         }
         if (tracker.busy(now)) schedule(POLL_MS) else if (presence.showing) schedule(IDLE_POLL_MS)
+    }
+
+    private fun label(now: Long, nodes: List<Node>) {
+        // Read every frame even when the overlay is off, so the shift total is right when it is turned on.
+        val text = glance.frame(now, nodes)
+        if (now < previewUntil) return
+        put(if (prefs.getBoolean(OVERLAY, true) && dasherInFront()) text else null)
+    }
+
+    private fun put(text: String?) {
+        val was = overlay.showing
+        try { overlay.show(text, prefs.getInt(PLACE, DEFAULT_PLACE)) } catch (e: Exception) {
+            android.util.Log.e("DashLogger", "overlay failed", e)
+            store.health(System.currentTimeMillis(), "overlay_failed", e.toString().take(200))
+        }
+        if (!was && overlay.showing) { handler.removeCallbacks(lookout); handler.postDelayed(lookout, LOOKOUT_MS) }
+    }
+
+    /** Shows a sample for a few seconds, to help you place it. */
+    fun preview() {
+        previewUntil = System.currentTimeMillis() + PREVIEW_MS
+        put("Offer  $1.77/mi  \u2022  est. $26/hr")
+        handler.removeCallbacks(endPreview)
+        handler.postDelayed(endPreview, PREVIEW_MS)
+    }
+    private val endPreview = Runnable { overlay.hide() }
+
+    /** Dasher is the app in front, and the phone is unlocked. */
+    private fun dasherInFront(): Boolean {
+        if ((getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager).isKeyguardLocked) return false
+        val apps = windows.filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+        val front = apps.firstOrNull { it.isActive } ?: apps.maxByOrNull { it.layer } ?: return false
+        val name = front.root?.packageName?.toString() ?: return overlay.showing // Briefly unreadable: leave it as it was.
+        return name == DASHER
     }
 
     private fun readDasher(): List<Node> {
@@ -175,6 +232,8 @@ class WatchService : AccessibilityService() {
     override fun onDestroy() {
         store.health(System.currentTimeMillis(), "logger_off")
         handler.removeCallbacksAndMessages(null)
+        overlay.hide()
+        running = null
         super.onDestroy()
     }
 
@@ -183,6 +242,17 @@ class WatchService : AccessibilityService() {
         const val PREFS = "status"
         const val LAST_SEEN = "last_seen"
         const val EVERYTHING = "everything"
+        const val OVERLAY = "overlay"
+        const val PLACE = "overlay_place"
+        const val DEFAULT_PLACE = 24
+        /** The service while it is on, so the app can show a preview. */
+        var running: WatchService? = null
+            private set
+        private const val SHIFT_START = "shift_start"
+        private const val SHIFT_CENTS = "shift_cents"
+        private const val SHIFT_SEEN = "shift_seen"
+        private const val LOOKOUT_MS = 1_000L
+        private const val PREVIEW_MS = 4_000L
         private const val LAST_ALIVE = "last_alive"
         private const val SETTLE_MS = 200L
         private const val POLL_MS = 1_000L

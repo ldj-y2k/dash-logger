@@ -29,6 +29,8 @@ data class Offer(
     val platinum: Boolean = false,
     val foundBy: String = "id",
     val storeAddress: String? = null,
+    /** You chose "Decline & pause store". */
+    val pausedStore: Boolean = false,
     val stops: Int? = null,
     val minutes: Int? = null,
     val tipsIncluded: Boolean = false,
@@ -283,6 +285,10 @@ class Tracker(private val sink: Sink) {
                 sink.offer(o.started, o.lastSeen, o.ended, o.why, o.offer)
             }
         }
+        if (r != null && !r.offer.pausedStore && nodes.any { it.label.startsWith("You've paused offers from this store") }) {
+            r.offer = r.offer.copy(pausedStore = true)
+            sink.offer(r.started, r.lastSeen, r.ended, r.why, r.offer)
+        }
         if (r != null) settle(r, now, nodes)
         if (r != null || everything) {
             val shape = shape(nodes)
@@ -305,6 +311,9 @@ class Tracker(private val sink: Sink) {
         r.offer = r.offer.copy(outcomeGuess = guess)
         sink.offer(r.started, r.lastSeen, r.ended, r.why, r.offer)
     }
+
+    /** After a restart: carry on with stops that were underway. */
+    fun resume(stops: List<Stop>, customers: Map<Long, String>, offers: Map<Long, Offer>) = trips.resume(stops, customers, offers)
 
     fun click(now: Long, node: Node) {
         trips.click(now, node)

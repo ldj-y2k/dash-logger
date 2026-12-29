@@ -62,6 +62,20 @@ class MainActivity : Activity() {
         })
         body.addView(text("For test dashes. When off, only screens around offers are saved. " +
             "When on, this includes delivery addresses, instructions and messages shown on screen.", 14f))
+        body.addView(Switch(this).apply {
+            text = "Show pay overlay on Dasher"; textSize = 16f; isChecked = prefs.getBoolean(WatchService.OVERLAY, true)
+            setPadding(0, dp(12), 0, dp(4))
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(WatchService.OVERLAY, on).apply(); if (on) preview() }
+        })
+        body.addView(text("Offers: pay per mile and estimated pay per hour. Between offers: pay per hour for this dash, waiting included. " +
+            "Hidden from \"Arrived at store\" until the delivery screen appears.", 14f))
+        body.addView(LinearLayout(this).apply {
+            for ((label, step) in listOf("Move up" to -3, "Move down" to 3)) addView(button(label) {
+                prefs.edit().putInt(WatchService.PLACE, (prefs.getInt(WatchService.PLACE, WatchService.DEFAULT_PLACE) + step).coerceIn(3, 90)).apply()
+                preview()
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        })
+        body.addView(button("Screen types") { startActivity(Intent(this, DetailActivity::class.java).putExtra(DetailActivity.TYPES, true)) })
         body.addView(button("Export") { startExport() })
         body.addView(button("Delete saved screens") { confirmDelete() })
         if (drops.isNotEmpty()) {
@@ -76,6 +90,11 @@ class MainActivity : Activity() {
         offers.forEach { body.addView(offerView(it)) }
     }
 
+    private fun preview() {
+        val s = WatchService.running
+        if (s != null) s.preview() else Toast.makeText(this, "Turn logging on to see the overlay.", Toast.LENGTH_SHORT).show()
+    }
+
     private fun offerView(o: OfferRow): View {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(16), 0, 0) }
         val pay = o.payCents?.let { String.format(Locale.US, "$%.2f", it / 100.0) } ?: "$?"
@@ -83,6 +102,7 @@ class MainActivity : Activity() {
         box.addView(text("$pay  •  ${o.miles ?: "?"} mi  •  ${o.store ?: "Unknown store"}", 16f, true))
         box.addView(text(time(o.startedMs) + (o.minutes?.let { "  •  $it min" } ?: ""), 14f))
         GUESSES[o.guess]?.let { box.addView(text("My guess: $it", 14f)) }
+        if (o.dropped) box.addView(text("Unassigned", 14f))
         o.finalCents?.let { box.addView(text("Paid " + money(it) + (o.tipCents?.let { t -> " (" + money(t) + " in tips)" } ?: ""), 14f)) }
         o.returnedCents?.let { box.addView(text("Came back. Was " + money(it) + " before.", 14f)) }
         box.addView(choices(CHOICES, o.decision) { store.setDecision(o.startedMs, it) })

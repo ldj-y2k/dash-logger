@@ -16,17 +16,17 @@ import java.util.zip.ZipOutputStream
 
 class OfferRow(
     val startedMs: Long, val payCents: Int?, val miles: Double?, val store: String?, val decision: String?,
-    val minutes: Int?, val guess: String?, val finalCents: Int?, val tipCents: Int?, val returnedCents: Int?,
+    val minutes: Int?, val guess: String?, val finalCents: Int?, val tipCents: Int?, val returnedCents: Int?, val dropped: Boolean,
 )
 
 class DropRow(val id: Long, val street: String?, val unit: String?, val seconds: Long?, val difficulty: String?, val visits: Int)
 
 /** The app's own database. Nothing here leaves the phone unless you export it. */
-class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 8), Sink {
+class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 9), Sink {
     /** All writes happen in order on one background thread. */
     val io = Executors.newSingleThreadExecutor()
 
-    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8).forEach { db.execSQL(it) } }
+    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9).forEach { db.execSQL(it) } }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) Schema.V2.forEach { db.execSQL(it) }
         if (oldVersion < 3) Schema.V3.forEach { db.execSQL(it) }
@@ -34,6 +34,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         if (oldVersion < 6) Schema.V6.forEach { db.execSQL(it) }
         if (oldVersion < 7) Schema.V7.forEach { db.execSQL(it) }
         if (oldVersion < 8) Schema.V8.forEach { db.execSQL(it) }
+        if (oldVersion < 9) Schema.V9.forEach { db.execSQL(it) }
     }
 
     private val prefs = context.getSharedPreferences("store", Context.MODE_PRIVATE)
@@ -73,6 +74,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         val later = ArrayList<() -> Unit>()
         val stops = LinkedHashMap<Long, Stop>()
         val me = this
+        val types = HashMap<String, LongArray>()
         val tracker = Tracker(object : Sink {
             override fun offer(startedMs: Long, lastSeenMs: Long, endedMs: Long?, endReason: String?, offer: Offer) {
                 offers[startedMs] = Found(lastSeenMs, endedMs, endReason, offer)
@@ -90,8 +92,15 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             if (click) db.rawQuery("SELECT view_id, label FROM clicks WHERE id = ?", arrayOf(id.toString()))
                 .use { c -> if (c.moveToFirst()) tracker.click(at, Node(c.getString(0), c.getString(1))) }
             else db.rawQuery("SELECT nodes FROM screens WHERE id = ?", arrayOf(id.toString()))
-                .use { c -> if (c.moveToFirst()) tracker.frame(at, nodes(c.getString(0) ?: "[]")) }
+                .use { c -> if (c.moveToFirst()) nodes(c.getString(0) ?: "[]").let { n ->
+                    tracker.frame(at, n)
+                    val type = Catalog.name(n)
+                    db.execSQL("UPDATE screens SET type = ? WHERE id = ?", arrayOf(type, id))
+                    types.getOrPut(type) { longArrayOf(at, at, 0) }.let { it[1] = at; it[2]++ }
+                } }
         }
+        db.delete("screen_types", "first_ms >= ?", arrayOf(events.minOf { it.first }.toString()))
+        for ((name, t) in types) db.execSQL("INSERT OR REPLACE INTO screen_types (name, first_ms, last_ms, count) VALUES (?, ?, ?, ?)", arrayOf(name, t[0], t[1], t[2]))
         // One offer that an older version logged as several becomes one again.
         val old = ArrayList<Long>()
         db.rawQuery("SELECT started_ms FROM offers WHERE decision IS NULL", null).use { c -> while (c.moveToNext()) old.add(c.getLong(0)) }
@@ -121,7 +130,8 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         return (0 until list.length()).map { i ->
             val o = list.getJSONObject(i)
             fun s(k: String) = if (o.has(k)) o.getString(k) else null
-            Node(s("id"), s("t"), s("desc"), s("c"), extra = s("box")?.let { mapOf("box" to it) } ?: emptyMap())
+            Node(s("id"), s("t"), s("desc"), s("c"),
+                extra = listOf("box", "title", "pane", "checked").mapNotNull { k -> s(k)?.let { k to it } }.toMap())
         }
     }
 
@@ -161,6 +171,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                 put("decline_note", offer.declineNote)
                 put("acceptance_rate", offer.acceptanceRate)
                 put("outcome_guess", offer.outcomeGuess)
+                put("paused_store", if (offer.pausedStore) 1 else 0)
                 put("pins", offer.pins.joinToString(" + ").ifEmpty { null })
                 put("offered_items", offer.itemCount)
                 put("badge", offer.badge)
@@ -176,12 +187,15 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
 
     override fun screen(atMs: Long, offerStartedMs: Long, kind: String, nodes: List<Node>) = write { db ->
         val idCheck = Format.isIdCheck(nodes)
+        val type = Catalog.name(nodes)
         val mayShowId = !idCheck && Format.mayShowId(nodes)
         db.insert("screens", null, ContentValues().apply {
-            put("at_ms", atMs); put("offer_started_ms", offerStartedMs)
+            put("at_ms", atMs); put("offer_started_ms", offerStartedMs); put("type", type)
             put("kind", kind + if (idCheck) "_id_check_text_withheld" else if (mayShowId) "_numbers_hidden" else "")
             put("nodes", Format.json(if (idCheck) Format.withoutText(nodes) else if (mayShowId) Format.hideNumbers(nodes) else nodes))
         })
+        db.execSQL("INSERT OR IGNORE INTO screen_types (name, first_ms, last_ms, count) VALUES (?, ?, ?, 0)", arrayOf(type, atMs, atMs))
+        db.execSQL("UPDATE screen_types SET count = count + 1, last_ms = ? WHERE name = ?", arrayOf(atMs, type))
     }
 
     override fun click(atMs: Long, offerStartedMs: Long, node: Node) = write { db ->
@@ -220,6 +234,11 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                 put("calls", stop.calls)
                 put("texts", stop.texts)
                 put("customer_hint", stop.hint)
+                put("store_alert", stop.alert)
+                put("unassigned_ms", stop.unassignedMs)
+                put("unassign_issue", stop.unassignIssue)
+                put("unassign_reason", stop.unassignReason)
+                put("completion_protected", stop.completionProtected?.let { if (it) 1 else 0 })
                 put("priority", if (stop.priority) 1 else 0)
             }, "id = ?", arrayOf(stop.id.toString()))
             if (drop && stop.name != null) person(db, stop.id, stop.name)
@@ -297,7 +316,8 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         fun plain(s: String) = s.substringBefore(" (").substringBefore("(").lowercase().filter { it.isLetterOrDigit() }
         val stores = row.title.split(", ").map { plain(it) }.filter { it.length >= 3 }
         val fits = ArrayList<Long>()
-        db.rawQuery("SELECT started_ms, store FROM offers WHERE started_ms BETWEEN ? AND ? AND outcome_guess IN ('accepted', 'likely_accepted')",
+        db.rawQuery("SELECT started_ms, store FROM offers WHERE started_ms BETWEEN ? AND ? AND outcome_guess IN ('accepted', 'likely_accepted') " +
+            "AND started_ms NOT IN (${Schema.DROPPED})",
             arrayOf((start - 60_000).toString(), (end + 60_000).toString())).use { c ->
             while (c.moveToNext()) {
                 val names = (c.getString(1) ?: "").split(" + ").map { plain(it) }.filter { it.length >= 3 }
@@ -344,7 +364,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
     private fun window(offerMs: Long, stops: List<Row>): Pair<Long, Long> {
         val from = if (offerMs != 0L) offerMs else stops.minOf { it["id"]!!.toLong() }
         val ended = rows("SELECT ended_ms FROM offers WHERE started_ms = ?", "$from").firstOrNull()?.get("ended_ms")?.toLongOrNull() ?: from
-        val done = stops.flatMap { listOf(it["id"], it["arrived_ms"], it["done_ms"]) }.mapNotNull { it?.toLongOrNull() }.maxOrNull()
+        val done = stops.flatMap { listOf(it["id"], it["arrived_ms"], it["done_ms"], it["unassigned_ms"]) }.mapNotNull { it?.toLongOrNull() }.maxOrNull()
         // After the last drop-off, the pay summary follows within a few seconds.
         return from to (done?.let { it + 20_000 } ?: ended)
     }
@@ -387,6 +407,35 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         db.insert("health", null, ContentValues().apply { put("at_ms", atMs); put("event", event); put("detail", detail) })
     }
 
+    /** Deliveries still underway, for a logger that has just restarted. */
+    fun underway(ready: (List<Stop>, Map<Long, String>, Map<Long, Offer>) -> Unit) = io.execute {
+        val stops = ArrayList<Stop>(); val people = HashMap<Long, String>(); val offers = LinkedHashMap<Long, Offer>()
+        try {
+            for (r in rows("SELECT s.*, p.name AS person, n.instructions, n.code FROM stops s LEFT JOIN people p ON p.stop_id = s.id " +
+                "LEFT JOIN notes n ON n.stop_id = s.id WHERE s.status = 'open' AND s.id > ? ORDER BY s.id", "${System.currentTimeMillis() - RESUME_MS}")) {
+                val id = r["id"]!!.toLong()
+                fun n(k: String) = r[k]?.toLongOrNull()
+                r["person"]?.let { people[id] = it }
+                stops.add(Stop(id, n("offer_started_ms"), r["kind"]!!, if (r["kind"] == "dropoff") r["person"] else r["store"], r["street"], r["city"], r["unit"], r["building"],
+                    r["due"], n("near_ms"), n("arrived_ms"), r["arrived_by"], n("started_ms"), n("done_ms"), "open", n("item_count")?.toInt(), r["handoff"], r["instructions"], r["code"],
+                    n("calls")?.toInt() ?: 0, n("texts")?.toInt() ?: 0, n("pickup_id"), r["priority"] == "1", r["customer_hint"], r["store_alert"]))
+                n("offer_started_ms")?.let { o -> rows("SELECT * FROM offers WHERE started_ms = ?", "$o").firstOrNull()?.let {
+                    offers[o] = Offer(payCents = it["pay_cents"]?.toIntOrNull(), store = it["store"], storeAddress = it["store_address"], outcomeGuess = "accepted") } }
+            }
+        } catch (e: Exception) { android.util.Log.e("DashLogger", "resume failed", e) }
+        ready(stops, people, offers)
+    }
+
+    /** Every kind of Dasher screen met so far, and the ones still to come. */
+    fun screenTypes(): List<Section> {
+        val when_ = SimpleDateFormat("EEE MMM d, h:mm a", Locale.US)
+        val all = rows(Schema.TYPES)
+        fun list(l: List<Row>) = l.map { Field(it["name"]!!.removePrefix(Catalog.NEW), "${it["count"]} saved, last ${when_.format(Date(it["last_ms"]!!.toLong()))}") }
+        val (new, known) = all.partition { it["name"]!!.startsWith(Catalog.NEW) }
+        return listOf(Section("Not recognized (${new.size})", list(new.sortedByDescending { it["last_ms"]!!.toLong() })), Section("Recognized (${known.size})", list(known)),
+            Section("Not seen yet", (Catalog.names - known.map { it["name"]!! }.toSet()).map { Field(it, null) }))
+    }
+
     fun setDecision(startedMs: Long, decision: String?) = write { db ->
         db.update("offers", ContentValues().apply {
             put("decision", decision)
@@ -406,7 +455,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                 if (c.isNull(2)) null else c.getDouble(2), c.getString(3), c.getString(4),
                 if (c.isNull(5)) null else c.getInt(5), c.getString(6),
                 if (c.isNull(7)) null else c.getInt(7), if (c.isNull(8)) null else c.getInt(8),
-                if (c.isNull(9)) null else c.getInt(9),
+                if (c.isNull(9)) null else c.getInt(9), c.getInt(10) == 1,
             ))
             out
         }
@@ -443,6 +492,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             Triple("customers.csv", Schema.CUSTOMER_HEADER, Schema.CUSTOMERS),
             Triple("earnings.csv", Schema.EARNINGS.substringAfter("SELECT ").substringBefore(" FROM").replace(", ", ","), Schema.EARNINGS),
             Triple("tips.csv", "source,offer_started_ms,dash,position,store,cents", Schema.TIPS),
+            Triple("screen_types.csv", "name,count,first_ms,last_ms", Schema.TYPES),
             Triple("items.csv", "stop_id,offer_started_ms,name,count,request,note", Schema.ITEMS),
         )) file(name) { line ->
             line(header)
@@ -462,7 +512,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             each("SELECT id FROM screens ORDER BY id") { ids.add(it.getLong(0)) }
             for (id in ids) readableDatabase.rawQuery(Schema.SCREEN, arrayOf(id.toString())).use { c ->
                 if (c.moveToFirst()) line("{\"at_utc\":\"${utc(c.getLong(0))}\",\"at_ms\":${c.getLong(0)}," +
-                    "\"offer_started_ms\":${c.getString(1)},\"kind\":\"${c.getString(2)}\",\"nodes\":${c.getString(3)}}")
+                    "\"offer_started_ms\":${c.getString(1)},\"kind\":\"${c.getString(2)}\",\"type\":${Format.quote(c.getString(4) ?: "")},\"nodes\":${c.getString(3)}}")
             }
         }
     }
@@ -477,8 +527,9 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         SimpleDateFormat(p, Locale.US).apply { timeZone = z }.format(Date(ms))
 
     companion object {
+        private const val RESUME_MS = 3 * 3_600_000L
         /** Raise this when the reader improves, so saved screens are read again. */
-        private const val READER = 7
+        private const val READER = 8
         @Volatile private var instance: Store? = null
         fun get(context: Context): Store = instance ?: synchronized(this) {
             instance ?: Store(context.applicationContext).also { instance = it }

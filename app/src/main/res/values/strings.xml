@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Dash Logger</string>
-    <string name="service_description">Records offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. With \"Save every Dasher screen\" on, it records every Dasher screen. Screens can include customer names and addresses. Everything stays on this phone unless you export it. It never taps anything, takes screenshots or records what you type.</string>
+    <string name="service_description">Records offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. With \"Save every Dasher screen\" on, it records every Dasher screen. Screens can include customer names and addresses. Everything stays on this phone unless you export it. It can show a small pay label over Dasher. It never taps anything, takes screenshots or records what you type.</string>
 </resources>

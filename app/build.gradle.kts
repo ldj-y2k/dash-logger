@@ -15,8 +15,8 @@ android {
         applicationId = "com.dashlogger.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "0.4.3"
+        versionCode = 12
+        versionName = "0.6"
     }
     signingConfigs {
         // Same key as the ready-made APK, so new builds install over it and keep your data.

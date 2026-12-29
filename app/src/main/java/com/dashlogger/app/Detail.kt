@@ -27,6 +27,8 @@ object Detail {
         val refused = decision == "declined" || decision == "timed_out"
         val pickups = j.stops.filter { it["kind"] == "pickup" }
         val drops = j.stops.filter { it["kind"] == "dropoff" }
+        val gone = j.stops.firstOrNull { it["status"] == "unassigned" }
+        val lost = gone != null && j.stops.none { it["status"] == "done" }
         val out = ArrayList<Section>()
 
         val pay = cents(o["pay_cents"]); val paid = cents(o["final_cents"])
@@ -34,7 +36,8 @@ object Detail {
         val start = ms(o["started_ms"]) ?: j.stops.mapNotNull { ms(it["id"]) }.minOrNull()
         val lastDone = drops.mapNotNull { ms(it["done_ms"]) }.maxOrNull()
         val spent = if (start != null && lastDone != null && ms(o["ended_ms"]) != null) lastDone - ms(o["ended_ms"])!! else null
-        fun na(v: String?) = v ?: if (refused) NA else null
+        fun na(v: String?) = v ?: if (refused || lost) NA else null
+        fun un(v: String?) = v ?: if (refused || gone == null) NA else null
 
         out += Section("Offer", listOf(
             Field("Date and time", start?.let { day(it) }),
@@ -57,6 +60,12 @@ object Detail {
             Field("Times \"Decline\" was opened", o["decline_prompts"]),
             Field("Effect on acceptance rate", o["decline_note"]),
             Field("Acceptance rate shown", o["acceptance_rate"]),
+            Field("Paused this store", if (o["paused_store"] == "1") "Yes" else if (decision == "declined") "No" else NA),
+            Field("Unassigned", ms(gone?.get("unassigned_ms"))?.let { time(it) } ?: if (refused) NA else "No"),
+            Field("What went wrong", un(gone?.get("unassign_issue"))),
+            Field("Reason you gave", un(gone?.get("unassign_reason"))),
+            Field("Completion rate protected", un(yes(gone?.get("completion_protected")))),
+            Field("Time spent before unassigning", un(span(ms(o["ended_ms"]), ms(gone?.get("unassigned_ms")))), true),
             Field("Came back from an earlier offer", j.earlier?.let { e ->
                 val was = cents(e["pay_cents"])
                 val gap = span(ms(e["ended_ms"]), ms(o["started_ms"]))
@@ -66,7 +75,7 @@ object Detail {
         ))
         out += Section("Waiting", listOf(
             Field("Waiting since", ms(o["idle_since_ms"])?.let { time(it) }),
-            Field("Waiting began", o["idle_from"]?.let { if (it.startsWith("dropoff")) "after a drop-off" else if (it == "started_waiting") "when offers were turned on" else "after a trip ended early" }),
+            Field("Waiting began", o["idle_from"]?.let { if (it.startsWith("dropoff")) "after a drop-off" else if (it.startsWith("unassigned")) "after you were unassigned" else if (it == "started_waiting") "when offers were turned on" else "after a trip ended early" }),
             Field("Wait before this offer", span(ms(o["idle_since_ms"]), ms(o["started_ms"])), true),
             Field("DoorDash's wait estimate", o["zone_wait"]),
             Field("Wait after the last drop-off", na(span(lastDone, j.nextOfferMs)), true),
@@ -102,13 +111,14 @@ object Detail {
                 Field("Address", s["street"]),
                 Field("Town", town(s["city"])),
                 Field("Store directions", s["id"]?.let { j.notes[it]?.get("instructions") }?.replace(" | ", "\n") ?: none),
+                Field("Store warning", s["store_alert"] ?: none),
                 Field("Order for", s["id"]?.let { p -> j.people[p] ?: drops.filter { it["pickup_id"] == p }.mapNotNull { j.people[it["id"]] }.joinToString(", ").ifEmpty { null } } ?: none),
                 Field("DoorDash's note about the customer", s["customer_hint"] ?: none),
                 Field("Priority customer", s["id"]?.let { yes(s["priority"]) } ?: none),
                 Field("Pick up by", s["due"] ?: none),
                 Field("Arrived", ms(s["arrived_ms"])?.let { time(it) + if (s["arrived_by"] == "tap") "" else " (estimated)" } ?: none),
                 Field("Left with order", done?.let { time(it) } ?: none),
-                Field("Time at store", span(ms(s["arrived_ms"]), done) ?: none, true),
+                Field("Time at store", span(ms(s["arrived_ms"]), done ?: ms(s["unassigned_ms"])) ?: none, true),
                 Field("Compared with pickup time", (if (due != null && done != null) late(done - due) else null) ?: none, true),
                 Field("Number of items", s["item_count"] ?: none),
                 Field("Items", list.joinToString("\n") { "${it["count"]} x ${it["name"]}" }.ifEmpty { null } ?: none),
@@ -123,7 +133,7 @@ object Detail {
         val pins = o["pins"]?.split(" + ")?.filter { it.isNotBlank() && Places.street(it.substringBefore(",")) !in listed } ?: emptyList()
         val ends = drops.ifEmpty { pins.map { mapOf("street" to "$it (from the map)") } }.ifEmpty { listOf(emptyMap()) }
         ends.forEachIndexed { i, s ->
-            val id = s["id"]; val none = if (refused && id == null) NA else null
+            val id = s["id"]; val none = if ((refused || lost) && id == null) NA else null
             val chat = j.messages.filter { it["stop_id"] == id && id != null && it["support"] != "1" }
             val due = dueMs(s["due"], ms(s["arrived_ms"]) ?: ms(id)); val done = ms(s["done_ms"])
             val from = pickups.firstOrNull { it["id"] == s["pickup_id"] && s["pickup_id"] != null }

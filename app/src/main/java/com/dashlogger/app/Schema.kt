@@ -39,6 +39,18 @@ object Schema {
     )
     /** Added in 0.4.3. */
     val V8 = listOf("ALTER TABLE stops ADD COLUMN customer_hint TEXT")
+    /** Added in 0.5. */
+    val V9 = listOf(
+        "ALTER TABLE stops ADD COLUMN unassigned_ms INTEGER", "ALTER TABLE stops ADD COLUMN unassign_issue TEXT",
+        "ALTER TABLE stops ADD COLUMN unassign_reason TEXT", "ALTER TABLE stops ADD COLUMN completion_protected INTEGER",
+        "ALTER TABLE stops ADD COLUMN store_alert TEXT", "ALTER TABLE offers ADD COLUMN paused_store INTEGER",
+        "ALTER TABLE screens ADD COLUMN type TEXT",
+        "CREATE TABLE screen_types (name TEXT PRIMARY KEY, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, count INTEGER NOT NULL)",
+    )
+    /** Offers you were unassigned from completely. */
+    const val DROPPED = "SELECT offer_started_ms FROM stops WHERE offer_started_ms IS NOT NULL GROUP BY offer_started_ms " +
+        "HAVING SUM(status = 'unassigned') > 0 AND SUM(status = 'done') = 0"
+    const val TYPES = "SELECT name, count, first_ms, last_ms FROM screen_types ORDER BY name"
     val CREATE = listOf(
         """CREATE TABLE offers (
             started_ms INTEGER PRIMARY KEY, utc_offset_min INTEGER NOT NULL,
@@ -55,13 +67,13 @@ object Schema {
     )
     const val RECENT = "SELECT o.started_ms, o.pay_cents, o.miles, o.store, o.decision, o.minutes, o.outcome_guess, o.final_cents, " +
         "o.final_tip_cents, " +
-        "(SELECT p.pay_cents FROM offers p WHERE p.started_ms = o.returned_from_ms) FROM offers o ORDER BY o.started_ms DESC LIMIT ?"
+        "(SELECT p.pay_cents FROM offers p WHERE p.started_ms = o.returned_from_ms), o.started_ms IN ($DROPPED) FROM offers o ORDER BY o.started_ms DESC LIMIT ?"
     const val DROPS = "SELECT id, street, unit, arrived_ms, done_ms, difficulty, customer_id, " +
         "(SELECT COUNT(*) FROM stops x WHERE x.customer_id = s.customer_id AND x.kind = 'dropoff') " +
         "FROM stops s WHERE kind = 'dropoff' ORDER BY id DESC LIMIT ?"
     private const val STOP_COLS = "s.id,s.utc_offset_min,s.offer_started_ms,s.pickup_id,s.kind,s.store,s.customer_id,s.building_id," +
         "s.street,s.unit,s.building,s.city,s.due,s.near_ms,s.arrived_ms,s.arrived_by,s.started_ms,s.done_ms,s.status," +
-        "s.item_count,s.handoff,s.calls,s.texts,s.priority,s.customer_hint,s.difficulty"
+        "s.item_count,s.handoff,s.calls,s.texts,s.priority,s.customer_hint,s.unassigned_ms,s.unassign_issue,s.unassign_reason,s.completion_protected,s.store_alert,s.difficulty"
     const val STOPS = "SELECT $STOP_COLS, (s.done_ms - s.arrived_ms) / 1000, p.name, n.instructions, n.code FROM stops s " +
         "LEFT JOIN people p ON p.stop_id = s.id LEFT JOIN notes n ON n.stop_id = s.id ORDER BY s.id"
     val STOP_HEADER = "first_seen_utc,first_seen_local," + STOP_COLS.replace("s.", "") + ",seconds_at_stop,customer_name,instructions,code"
@@ -78,11 +90,11 @@ object Schema {
     private const val COLS = "started_ms,utc_offset_min,last_seen_ms,ended_ms,end_reason,dd_offer_id,pay_cents,miles," +
         "store,store_count,deliver_by,may_pay_more,platinum,found_by,decision,decision_marked_ms," +
         "store_address,stops,minutes,tips_included,countdown_start,seconds_left,decline_prompts,decline_note,acceptance_rate,outcome_guess," +
-        "pins,offered_items,badge,returned_from_ms,returned_why,idle_since_ms,idle_from,zone_wait,final_cents,final_base_cents,final_peak_cents,final_tip_cents"
+        "pins,offered_items,badge,returned_from_ms,returned_why,idle_since_ms,idle_from,zone_wait,final_cents,final_base_cents,final_peak_cents,final_tip_cents,paused_store"
     const val OFFERS = "SELECT $COLS FROM offers ORDER BY started_ms"
     const val OFFER_HEADER = "started_utc,started_local,$COLS"
     const val CLICKS = "SELECT at_ms, NULLIF(offer_started_ms, 0), view_id, label, class FROM clicks ORDER BY id"
     const val NOTICES = "SELECT at_ms, kind, text FROM notices ORDER BY id"
     const val HEALTH = "SELECT at_ms, event, detail FROM health ORDER BY at_ms, id"
-    const val SCREEN = "SELECT at_ms, NULLIF(offer_started_ms, 0), kind, nodes FROM screens WHERE id = ?"
+    const val SCREEN = "SELECT at_ms, NULLIF(offer_started_ms, 0), kind, nodes, type FROM screens WHERE id = ?"
 }

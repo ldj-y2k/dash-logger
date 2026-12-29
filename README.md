@@ -1,6 +1,6 @@
-# Dash Logger 0.4.3
+# Dash Logger 0.6
 
-Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. Read-only, with no internet or location permission.
+Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. It never taps or changes anything in Dasher, and has no internet or location permission.
 
 ## Install on the A16
 
@@ -16,6 +16,18 @@ Open the Dasher app, then return to Dash Logger. "Dasher app last read" should s
 
 Tap an offer or a delivery to see everything saved about it. Every page has the same sections and labels in the same order. A dash means Dasher never showed it, and * means the app worked it out. **Not used yet** lists other text from the same job, by Dasher's internal name, with repeats merged.
 
+## Pay overlay
+
+A small label over Dasher. It ignores touches. Turn it off or move it on the main page.
+
+- **Offer**: pay per mile and estimated pay per hour, from Dasher's own pay, distance and time.
+- **Shift**: this dash's total divided by time since it began, waiting included. Dasher adds a delivery's pay when it ends, so the rate falls during a delivery. After joining partway through a dash, it appears once the next delivery summary shows the online time.
+- **Hidden** from "Arrived at store" until the delivery screen appears, and on every screen not known to be safe: help, chat, camera, drop-off steps and anything unrecognized. An offer that arrives while you are at a store still shows its rate.
+
+## Screen types
+
+**Screen types** on the main page lists every kind of Dasher screen that has been saved, how often and when. New or changed screens appear under **Not recognized**. The names are also in `screen_types.csv`, and as `type` on each line of `screens.jsonl`.
+
 ## What the export holds
 
 - `offers.csv`: one row per offer.
@@ -28,10 +40,13 @@ Tap an offer or a delivery to see everything saved about it. Every page has the 
   - `seconds_left`: time left on the countdown when the offer went away. `countdown_start` is the first value seen.
   - `decline_prompts`: how many times the "Are you sure?" pop-up opened. `decline_note` and `acceptance_rate` come from it.
   - `found_by`: `layout` is the current Dasher screen (tested with 8.114.0), `id` an older one, `text` a last-resort check.
+  - `paused_store` is 1 if you chose "Decline & pause store".
 - `stops.csv`: one row per pickup and drop-off.
   - `arrived_ms`: for a store, your "Arrived at store" tap. For a drop-off, when Dasher first said "Arriving soon". `done_ms` is "Confirm pickup", or when the drop-off was finished. `seconds_at_stop` is the difference.
   - `customer_id` is made from street, apartment and ZIP with a secret key kept on the phone. `building_id` leaves out the apartment.
   - `instructions` for a store are its parking and entry directions. `priority` is 1 if DoorDash support called it a priority customer.
+  - `status` is `unassigned` if you dropped the order. `unassigned_ms`, `unassign_issue`, `unassign_reason` and `completion_protected` come from Dasher's Help screens.
+  - `store_alert` is a warning such as "Have staff check DoorDash tablet".
   - `offer_started_ms` matches `offers.csv`. `pickup_id` is the pickup a drop-off came from.
 - `customers.csv`: visits, average time and difficulty for each customer ID.
 - `items.csv`: order items. `note` is everything shown under the item, mostly menu choices. `request` is only what the customer wrote. `stop_id` is the pickup, or the offer if you opened the list before accepting.

@@ -188,6 +188,64 @@ fun main() {
         check("final pay", m.pay[60_000L] == FinalPay(975, 225, 100, listOf(Tip("Test Diner (Main St)", 650))))
         t.frame(1_500_000, now(40)); check("wait since drop-off", m.offers[1_500_000L]!!.offer.let { it.idleSince == 960_000L && it.idleFrom!!.startsWith("dropoff") })
     }
+    // Dropping an order through Help.
+    fun radio(on: Boolean) = Node(null, null, cls = "RadioButton", extra = mapOf("checked" to "$on"))
+    val help = listOf(n("Let us know what happened"), radio(false), n("Line is too long"), radio(true), n("Other reason"), n("Order not found in system"), n("For Pat Q. \u2022 Test Diner"))
+    val dropped = help + n("You've been unassigned from this order") + n("Got it")
+    Memory().let { m -> val t = Tracker(m)
+        t.frame(1_000, finding); t.frame(60_000, now(40)); t.frame(70_000, blank); t.frame(71_000, atStore); t.click(300_000, n("Arrived at store"))
+        t.frame(400_000, listOf(radio(true), n("Unassign with no pay"), n("Worry-free unassign"))); t.frame(401_000, help); t.frame(402_000, dropped); t.frame(403_000, atStore); t.frame(410_000, finding)
+        val s = m.stops.values.single()
+        check("unassigned: $s", s.status == "unassigned" && s.unassignedMs == 402_000L && s.unassignIssue == "Order not found in system" && s.unassignReason == "Other reason" && s.completionProtected == true && s.doneMs == null)
+        t.frame(420_000, done); check("dropped order not paid", m.pay.isEmpty())
+        t.frame(900_000, now(40)); check("wait since unassigned", m.offers[900_000L]!!.offer.let { it.idleSince == 402_000L && it.idleFrom!!.startsWith("unassigned") })
+    }
+    // Dropping one order of a stack leaves the other going.
+    Memory().let { m -> val t = Tracker(m)
+        val other = listOf(n("Pick up by 5:20 PM"), i("user_name_label", "Pickup from"), i("user_name", "Sample Noodles"), i("address_line_1", "9 Main Street"), i("address_line_2", "Sampleton, ME 04000, USA"))
+        t.frame(1_000, stack); t.frame(2_000, blank); t.frame(9_000, atStore); t.frame(20_000, dropped); t.frame(60_000, other); t.click(90_000, n("Confirm pickup"))
+        t.frame(91_000, card); t.frame(200_000, steps); t.frame(300_000, done)
+        check("stack goes on", m.stops.values.map { it.status } == listOf("unassigned", "done", "done") && m.pay.keys == setOf(1_000L))
+    }
+    // The logger restarts while you are at the store.
+    Memory().let { m -> val t = Tracker(m)
+        t.resume(listOf(Stop(71_000, 60_000, "pickup", "Test Diner (Main St)", "12 Main Street", "Sampleton, ME 04000, USA", arrivedMs = 300_000, arrivedBy = "tap")), mapOf(71_000L to "Pat Q"), mapOf(60_000L to Offer(payCents = 975, store = "Test Diner")))
+        t.frame(400_000, inStore); t.click(520_000, n("Confirm pickup")); t.frame(521_000, card); t.frame(920_000, steps); t.frame(960_000, done)
+        val (a, b) = m.stops.values.toList()
+        check("carried on: $a $b", m.stops.size == 2 && a.id == 71_000L && a.status == "done" && a.arrivedMs == 300_000L && b.offerStartedMs == 60_000L && b.pickupId == a.id && m.pay.keys == setOf(60_000L))
+    }
+    Memory().let { m -> val t = Tracker(m)
+        t.frame(1000, now(40)); t.frame(2000, ask(38)); t.frame(3000, listOf(n("You've paused offers from this store. Tell us why."), n("Submit")))
+        check("paused store", m.offers.values.single().offer.let { it.pausedStore && it.outcomeGuess == "declined" })
+    }
+    check("screen names", listOf(now(40), ask(38), finding, atStore, card, done, help, dropped).map { Catalog.name(it) } ==
+        listOf("Offer", "Offer: decline prompt", "Waiting for offers", "Pickup: overview", "Drop-off: overview", "Delivery summary", "Unassign: reason", "Unassign: confirmed"))
+    check("new screen", Catalog.name(listOf(n("Something else 12"))) == "New: Something else #")
+    // The pay overlay.
+    Glance().let { g ->
+        fun wait(total: String) = total.map { n("$it") } + n("This dash") + n("Finding offers") + n("Zone offer wait")
+        val drive = atStore.take(5) + i("stepDistance", "200 ft") + i("bottom_sheet_eta_v2", "5:00 pm")
+        val min = 60_000L
+        g.frame(0, wait("$0.00")); g.frame(2_000, wait("$0.00"))
+        check("nothing earned yet", g.frame(10 * min, wait("$0.00")) == null)
+        g.frame(10 * min + 100, wait("$6.00")); check("shift", g.frame(10 * min + 500, wait("$6.00"))?.startsWith("Shift  $3") == true)
+        val o = g.frame(10 * min + 1000, now(40)); check("offer rate: $o", o != null && o.startsWith("Offer  $") && o.contains("/mi  \u2022  est. $") && o.endsWith("/hr"))
+        check("kept on prompt", g.frame(10 * min + 2000, ask(38)) == o)
+        check("driving to store", g.frame(12 * min, drive)?.startsWith("Shift") == true)
+        g.click("Arrived at store")
+        check("hidden in store", listOf(drive, atStore, inStore, blank, listOf(n("Something else"))).all { g.frame(15 * min, it) == null })
+        check("looking ahead in store", g.frame(15 * min + 1, card + n("Copy address")) == null && g.frame(15 * min + 2, drive) == null)
+        check("offer in store", g.frame(16 * min, now(40)) == o && g.frame(16 * min + 1000, inStore) == null)
+        check("delivery screen", g.frame(20 * min, card) != null && g.frame(25 * min, steps) == null)
+        val end = listOf(n("This dash so far")) + "$12.00".map { n("$it") } + n("Total online time") + n("30 min") + n("Continue dashing")
+        check("summary hidden", g.frame(30 * min, end) == null && g.frame(30 * min + 1500, end) == null)
+        check("shift rate", g.frame(30 * min + 3000, wait("$12.00")).let { it == "Shift  $24.00/hr" || it == "Shift  $23.96/hr" })
+        g.frame(31 * min, wait("$1.00")); check("rolling digits ignored", g.shift!!.cents == 1200)
+        check("dasher gone", g.frame(32 * min, emptyList()) == null)
+    }
+    Glance().let { g -> // Pickup screen that says you are inside, though the tap was never reported.
+        g.frame(0, inStore); check("missed tap", g.frame(1000, atStore + i("stepDistance", "0 ft")) == null)
+    }
     // Declined, then offered again as part of a stack.
     Memory().let { m -> val t = Tracker(m)
         t.frame(1000, now(40, stop = "2 stops (9 mi) \u2022 30 min")); t.frame(2000, ask(38)); t.frame(3000, blank); t.frame(4000, finding)
@@ -240,7 +298,7 @@ fun main() {
     check("codes", LegReader.findCode("gate code 1234#") == "1234#" && LegReader.findCode("Call 555 when here") == null && LegReader.findCode("code: *0912") == "*0912")
     check("csv", Format.csv(listOf("a,b", "q\"x", null, 5)) == "\"a,b\",\"q\"\"x\",,5")
     java.io.File(System.getProperty("out")).writeText(Format.json(listOf(Node("a", "x\"\\\n\t😀é", "d", "Button", 2, true, false))))
-    java.io.File(System.getProperty("out") + ".sql").writeText((Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8).joinToString(";\n", postfix = ";\n") +
+    java.io.File(System.getProperty("out") + ".sql").writeText((Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9).joinToString(";\n", postfix = ";\n") +
         listOf(Schema.OFFERS, Schema.EARNINGS, Schema.TIPS, Schema.STOPS, Schema.ITEMS, Schema.MESSAGES, Schema.CUSTOMERS, Schema.DROPS.replace("?", "5"), Schema.NOTICES, Schema.HEALTH, Schema.CLICKS, Schema.RECENT.replace("?", "5"), Schema.SCREEN.replace("?", "1")).joinToString(";\n", postfix = ";\n"))
     println("$checks checks passed")
 }

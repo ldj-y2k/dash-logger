@@ -16,6 +16,7 @@ class DetailActivity : Activity() {
     private lateinit var body: LinearLayout
     private val store by lazy { Store.get(this) }
     private var unused: List<Field>? = null
+    private val types by lazy { intent.getBooleanExtra(TYPES, false) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,7 +29,7 @@ class DetailActivity : Activity() {
     private fun load() {
         val offer = intent.getLongExtra(OFFER, 0); val stop = intent.getLongExtra(STOP, 0)
         store.io.execute {
-            val sections = try { store.job(offer, stop)?.let { Detail.build(it) } } catch (e: Exception) {
+            val sections = try { if (types) store.screenTypes() else store.job(offer, stop)?.let { Detail.build(it) } } catch (e: Exception) {
                 android.util.Log.e("DashLogger", "detail failed", e); null
             }
             runOnUiThread { if (!isDestroyed) draw(sections, offer, stop) }
@@ -39,18 +40,20 @@ class DetailActivity : Activity() {
         body.removeAllViews()
         if (sections == null) { body.addView(text("Couldn't load this record.", 16f)); return }
         val prefs = getSharedPreferences(WatchService.PREFS, Context.MODE_PRIVATE)
-        val hide = prefs.getBoolean(HIDE, false)
-        body.addView(Switch(this).apply {
+        val hide = !types && prefs.getBoolean(HIDE, false)
+        if (types) body.addView(text("Each kind of Dasher screen that has been saved. Not recognized means it is saved but not used yet, or Dasher has changed it.", 14f))
+        else body.addView(Switch(this).apply {
             text = "Hide empty fields"; textSize = 16f; isChecked = hide
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(HIDE, on).apply(); draw(sections, offer, stop) }
         })
-        body.addView(text("\u2014 means Dasher never showed it. * means worked out by this app.", 13f, GREY))
+        if (!types) body.addView(text("\u2014 means Dasher never showed it. * means worked out by this app.", 13f, GREY))
         for (s in sections) {
             val fields = if (hide) s.fields.filter { it.value != null && it.value != Detail.NA } else s.fields
             if (fields.isEmpty()) continue
             body.addView(text(s.title, 20f, bold = true).apply { setPadding(0, dp(20), 0, dp(4)) })
             fields.forEach { addField(it) }
         }
+        if (types) return
         body.addView(text("Not used yet", 20f, bold = true).apply { setPadding(0, dp(20), 0, dp(4)) })
         val more = unused
         if (more != null) {
@@ -84,6 +87,7 @@ class DetailActivity : Activity() {
     companion object {
         const val OFFER = "offer"
         const val STOP = "stop"
+        const val TYPES = "types"
         private const val HIDE = "hide_empty"
         private val GREY = Color.parseColor("#5F5F5F")
     }

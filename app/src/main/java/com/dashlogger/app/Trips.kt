@@ -33,6 +33,13 @@ data class Stop(
     val priority: Boolean = false,
     /** DoorDash's note about the customer, such as "tends to leave higher tips". */
     val hint: String? = null,
+    /** A warning about the store, such as "Have staff check DoorDash tablet". */
+    val alert: String? = null,
+    val unassignedMs: Long? = null,
+    /** The problem picked in Help, then the reason picked for unassigning. */
+    val unassignIssue: String? = null,
+    val unassignReason: String? = null,
+    val completionProtected: Boolean? = null,
 )
 
 data class Item(val name: String, val count: Int, val note: String? = null) {
@@ -47,6 +54,7 @@ data class Leg(
     val kind: String, val name: String? = null, val street: String? = null, val city: String? = null,
     val unit: String? = null, val building: String? = null, val due: String? = null, val customer: String? = null,
     val handoff: String? = null, val instructions: List<String> = emptyList(), val code: String? = null, val hint: String? = null,
+    val alert: String? = null,
 )
 
 object LegReader {
@@ -92,7 +100,8 @@ object LegReader {
         val drop = kind == "dropoff"
         return Leg(kind, name, street, city, if (drop) after(ls, "Apt/Suite") else null, if (drop) after(ls, "Building Name") else null,
             due.groupValues[2], customer, if (drop) handoff(ls) else null, if (drop) notes(ls) else storeNotes(ls), if (drop) code(ls) else null,
-            ls.firstOrNull { it.label.startsWith("This customer ") }?.label)
+            ls.firstOrNull { it.label.startsWith("This customer ") }?.label,
+            id("order_not_in_system_banner"))
     }
 
     /** Notes on the drop-off steps, which show no name or address. */
@@ -140,6 +149,18 @@ class Trips(private val sink: Sink) {
     private val savedItems = HashMap<Long, List<Item>>()
     private val savedMessages = HashSet<String>()
     private var stepsSeen = false
+    private var issue: String? = null
+    private var reason: String? = null
+    private var guarded: Boolean? = null
+    private var dropped: Stop? = null
+
+    fun resume(open: List<Stop>, customers: Map<Long, String>, offers: Map<Long, Offer>) {
+        if (stops.isNotEmpty() || current != null) return
+        stops.addAll(open)
+        active.putAll(offers)
+        for (s in open) if (s.kind == "pickup") customers[s.id]?.let { n -> customerPickup[n] = s.id; s.offerStartedMs?.let { customerOffer[n] = it } }
+        current = open.lastOrNull { it.status == "open" }
+    }
 
     var idleSince: Long? = null; private set
     var idleFrom: String? = null; private set
@@ -168,8 +189,11 @@ class Trips(private val sink: Sink) {
         if (nodes.any { it.label == "Dash Paused" } || nodes.any { it.label == "dx.home_screen.schedule" }) {
             idleSince = null; idleFrom = null; zoneWait = null
         }
+        if (unassign(now, nodes)) return accepted
         messages(now, nodes)
         val leg = LegReader.read(nodes)
+        // The dropped order can stay on screen for a moment.
+        if (leg != null && current == null && dropped?.let { now - it.unassignedMs!! < 10_000 && matches(it, leg) } == true) return accepted
         if (leg != null) {
             onLeg(now, leg, accepted)
             items(nodes, leg)
@@ -187,6 +211,29 @@ class Trips(private val sink: Sink) {
         }
         if (c.kind == "pickup" && c.arrivedMs == null && nodes.any { it.label == "Start pickup" }) save(c.copy(arrivedMs = now, arrivedBy = "screen"))
         return accepted
+    }
+
+    /** Follows Help > Unassign. Returns true once Dasher confirms it. */
+    private fun unassign(now: Long, nodes: List<Node>): Boolean {
+        val ls = nodes.filter { it.label.isNotEmpty() }
+        val sure = ls.any { it.label == UNASSIGNED }
+        val why = ls.any { it.label == WHY }
+        if (sure || why || ls.any { it.label == "Unassign with no pay" }) {
+            ls.zipWithNext().firstOrNull { (_, b) -> ORDER_FOR.matches(b.label) }?.let { issue = it.first.label }
+            if (ls.any { it.label == "Worry-free unassign" }) guarded = true
+        }
+        if (why) {
+            val i = nodes.indexOfFirst { it.cls == "RadioButton" && it.extra["checked"] == "true" }
+            if (i >= 0) nodes.drop(i + 1).firstOrNull { it.label.isNotEmpty() }?.let { reason = it.label }
+        }
+        if (!sure) return false
+        val c = current ?: return true
+        val s = c.copy(status = "unassigned", unassignedMs = now, unassignIssue = issue, unassignReason = reason, completionProtected = guarded)
+        save(s)
+        dropped = s
+        current = null
+        issue = null; reason = null; guarded = null
+        return true
     }
 
     fun click(now: Long, node: Node) {
@@ -263,7 +310,7 @@ class Trips(private val sink: Sink) {
             }
         }
         return s.copy(name = s.name ?: l.name, street = s.street ?: l.street, city = s.city ?: l.city, unit = s.unit ?: l.unit,
-            building = s.building ?: l.building, due = l.due ?: s.due, handoff = s.handoff ?: l.handoff, instructions = notes, code = s.code ?: l.code, hint = s.hint ?: l.hint)
+            building = s.building ?: l.building, due = l.due ?: s.due, handoff = s.handoff ?: l.handoff, instructions = notes, code = s.code ?: l.code, hint = s.hint ?: l.hint, alert = s.alert ?: l.alert)
     }
 
     /** Moving on to another stop. */
@@ -277,14 +324,14 @@ class Trips(private val sink: Sink) {
 
     /** Back to waiting, or the end-of-delivery summary: the trip is over. */
     private fun finish(now: Long, completed: Boolean) {
-        val c = current
-        if (c == null) return
+        val c = current ?: stops.lastOrNull() ?: return
         if (c.status == "open") save(if (c.kind == "dropoff" && completed) c.copy(doneMs = now, status = "done") else c.copy(status = "not_finished"))
-        val last = current!!
+        val last = stops.first { it.id == c.id }
         for (s in stops.filter { it.status == "open" }) sink.stop(s.copy(status = "not_finished"))
-        idleSince = last.doneMs ?: now
-        idleFrom = if (last.status == "done") "dropoff:${last.id}" else "stopped"
-        lastTrip = now to LinkedHashMap(active)
+        idleSince = last.doneMs ?: last.unassignedMs ?: now
+        idleFrom = when (last.status) { "done" -> "dropoff:${last.id}"; "unassigned" -> "unassigned:${last.id}"; else -> "stopped" }
+        // An offer you were fully unassigned from is not the one being paid.
+        lastTrip = now to active.filterKeys { o -> stops.filter { it.offerStartedMs == o }.let { s -> s.isEmpty() || s.any { it.status != "unassigned" } } }
         current = null
         stops.clear(); active.clear(); customerOffer.clear(); customerPickup.clear()
         stepsSeen = false
@@ -343,6 +390,9 @@ class Trips(private val sink: Sink) {
     }
 
     companion object {
+        const val UNASSIGNED = "You've been unassigned from this order"
+        const val WHY = "Let us know what happened"
+        private val ORDER_FOR = Regex("^For .+ \u2022 .+")
         private const val OFFER_LIFE_MS = 3 * 3600_000L
 
         fun offerItems(nodes: List<Node>): List<Item> {
