@@ -1,0 +1,487 @@
+package com.dashlogger.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class OfferRow(
+    val startedMs: Long, val payCents: Int?, val miles: Double?, val store: String?, val decision: String?,
+    val minutes: Int?, val guess: String?, val finalCents: Int?, val tipCents: Int?, val returnedCents: Int?,
+)
+
+class DropRow(val id: Long, val street: String?, val unit: String?, val seconds: Long?, val difficulty: String?, val visits: Int)
+
+/** The app's own database. Nothing here leaves the phone unless you export it. */
+class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 8), Sink {
+    /** All writes happen in order on one background thread. */
+    val io = Executors.newSingleThreadExecutor()
+
+    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8).forEach { db.execSQL(it) } }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) Schema.V2.forEach { db.execSQL(it) }
+        if (oldVersion < 3) Schema.V3.forEach { db.execSQL(it) }
+        if (oldVersion < 5) Schema.V5.forEach { db.execSQL(it) }
+        if (oldVersion < 6) Schema.V6.forEach { db.execSQL(it) }
+        if (oldVersion < 7) Schema.V7.forEach { db.execSQL(it) }
+        if (oldVersion < 8) Schema.V8.forEach { db.execSQL(it) }
+    }
+
+    private val prefs = context.getSharedPreferences("store", Context.MODE_PRIVATE)
+
+    /** Random key for customer IDs. It never leaves this phone. */
+    private val secret: ByteArray by lazy {
+        val saved = prefs.getString("secret", null)
+        if (saved != null) android.util.Base64.decode(saved, android.util.Base64.NO_WRAP)
+        else ByteArray(32).also {
+            java.security.SecureRandom().nextBytes(it)
+            prefs.edit().putString("secret", android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)).commit()
+        }
+    }
+
+    /** Once after updating: runs the saved screens through the current reader to fill in and correct earlier dashes. */
+    fun catchUp() = io.execute {
+        if (prefs.getInt("caught_up", 0) >= READER) return@execute
+        try {
+            replay(writableDatabase)
+            prefs.edit().putInt("caught_up", READER).apply()
+            health(System.currentTimeMillis(), "caught_up", "reader=$READER")
+        } catch (e: Exception) {
+            android.util.Log.e("DashLogger", "catch-up failed", e)
+            health(System.currentTimeMillis(), "catch_up_failed", e.toString().take(200))
+        }
+    }
+
+    private class Found(val last: Long, val ended: Long?, val why: String?, val offer: Offer)
+
+    private fun replay(db: SQLiteDatabase) {
+        val events = ArrayList<Triple<Long, Boolean, Long>>()
+        db.rawQuery("SELECT at_ms, id FROM screens WHERE kind != 'before' AND kind NOT LIKE '%withheld'", null)
+            .use { c -> while (c.moveToNext()) events.add(Triple(c.getLong(0), false, c.getLong(1))) }
+        db.rawQuery("SELECT at_ms, id FROM clicks", null).use { c -> while (c.moveToNext()) events.add(Triple(c.getLong(0), true, c.getLong(1))) }
+        if (events.isEmpty()) return
+        val offers = LinkedHashMap<Long, Found>()
+        val later = ArrayList<() -> Unit>()
+        val stops = LinkedHashMap<Long, Stop>()
+        val me = this
+        val tracker = Tracker(object : Sink {
+            override fun offer(startedMs: Long, lastSeenMs: Long, endedMs: Long?, endReason: String?, offer: Offer) {
+                offers[startedMs] = Found(lastSeenMs, endedMs, endReason, offer)
+            }
+            override fun screen(atMs: Long, offerStartedMs: Long, kind: String, nodes: List<Node>) = Unit
+            override fun click(atMs: Long, offerStartedMs: Long, node: Node) = Unit
+            override fun stop(stop: Stop) { stops[stop.id] = stop }
+            override fun items(key: Long, offerStartedMs: Long, customer: String?, items: List<Item>) { later.add { me.items(key, offerStartedMs, customer, items) } }
+            override fun message(atMs: Long, stopId: Long, who: String, support: Boolean, text: String) { later.add { me.message(atMs, stopId, who, support, text) } }
+            override fun finalPay(offerStartedMs: Long, pay: FinalPay) { later.add { me.finalPay(offerStartedMs, pay) } }
+            override fun earned(atMs: Long, page: DashPage, index: Int, row: Earned) { later.add { me.earned(atMs, page, index, row) } }
+        })
+        tracker.everything = true
+        for ((at, click, id) in events.sortedBy { it.first }) {
+            if (click) db.rawQuery("SELECT view_id, label FROM clicks WHERE id = ?", arrayOf(id.toString()))
+                .use { c -> if (c.moveToFirst()) tracker.click(at, Node(c.getString(0), c.getString(1))) }
+            else db.rawQuery("SELECT nodes FROM screens WHERE id = ?", arrayOf(id.toString()))
+                .use { c -> if (c.moveToFirst()) tracker.frame(at, nodes(c.getString(0) ?: "[]")) }
+        }
+        // One offer that an older version logged as several becomes one again.
+        val old = ArrayList<Long>()
+        db.rawQuery("SELECT started_ms FROM offers WHERE decision IS NULL", null).use { c -> while (c.moveToNext()) old.add(c.getLong(0)) }
+        for (o in old) {
+            if (o in offers) continue
+            val into = offers.entries.firstOrNull { o > it.key && o <= (it.value.ended ?: it.value.last) }?.key ?: continue
+            db.execSQL("UPDATE screens SET offer_started_ms = ? WHERE offer_started_ms = ?", arrayOf(into, o))
+            db.execSQL("UPDATE clicks SET offer_started_ms = ? WHERE offer_started_ms = ?", arrayOf(into, o))
+            db.delete("offers", "started_ms = ?", arrayOf(o.toString()))
+        }
+        // Rereading replaces the same deliveries. Drop leftovers you have not marked.
+        val span = arrayOf(events.minOf { it.first }.toString(), events.maxOf { it.first }.toString())
+        val oldStops = ArrayList<Long>()
+        db.rawQuery("SELECT id FROM stops WHERE difficulty IS NULL AND id BETWEEN ? AND ?", span).use { c -> while (c.moveToNext()) oldStops.add(c.getLong(0)) }
+        for (o in oldStops) if (o !in stops) {
+            db.delete("stops", "id = ?", arrayOf(o.toString()))
+            for (t in listOf("people", "notes", "items")) db.delete(t, "stop_id = ?", arrayOf(o.toString()))
+        }
+        // These join the same queue, ahead of nothing that depends on them.
+        offers.forEach { (started, f) -> offer(started, f.last, f.ended, f.why, f.offer) }
+        stops.values.forEach { stop(it) }
+        later.forEach { it() }
+    }
+
+    private fun nodes(json: String): List<Node> {
+        val list = org.json.JSONArray(json)
+        return (0 until list.length()).map { i ->
+            val o = list.getJSONObject(i)
+            fun s(k: String) = if (o.has(k)) o.getString(k) else null
+            Node(s("id"), s("t"), s("desc"), s("c"), extra = s("box")?.let { mapOf("box" to it) } ?: emptyMap())
+        }
+    }
+
+    private fun write(work: (SQLiteDatabase) -> Unit) {
+        io.execute {
+            try { work(writableDatabase) } catch (e: Exception) { android.util.Log.e("DashLogger", "write failed", e) }
+        }
+    }
+
+    override fun offer(startedMs: Long, lastSeenMs: Long, endedMs: Long?, endReason: String?, offer: Offer) {
+        val offset = TimeZone.getDefault().getOffset(startedMs) / 60_000
+        write { db ->
+            val key = ContentValues().apply {
+                put("started_ms", startedMs); put("utc_offset_min", offset); put("last_seen_ms", lastSeenMs)
+            }
+            db.insertWithOnConflict("offers", null, key, SQLiteDatabase.CONFLICT_IGNORE)
+            val v = ContentValues().apply {
+                put("last_seen_ms", lastSeenMs)
+                put("ended_ms", endedMs)
+                put("end_reason", endReason)
+                put("dd_offer_id", offer.ddOfferId)
+                put("pay_cents", offer.payCents)
+                put("miles", offer.miles)
+                put("store", offer.store)
+                put("store_count", offer.stores)
+                put("deliver_by", offer.deliverBy)
+                put("may_pay_more", if (offer.mayPayMore) 1 else 0)
+                put("platinum", if (offer.platinum) 1 else 0)
+                put("found_by", offer.foundBy)
+                put("store_address", offer.storeAddress)
+                put("stops", offer.stops)
+                put("minutes", offer.minutes)
+                put("tips_included", if (offer.tipsIncluded) 1 else 0)
+                put("countdown_start", offer.countdownStart)
+                put("seconds_left", offer.secondsLeft)
+                put("decline_prompts", offer.declinePrompts)
+                put("decline_note", offer.declineNote)
+                put("acceptance_rate", offer.acceptanceRate)
+                put("outcome_guess", offer.outcomeGuess)
+                put("pins", offer.pins.joinToString(" + ").ifEmpty { null })
+                put("offered_items", offer.itemCount)
+                put("badge", offer.badge)
+                put("returned_from_ms", offer.returnedFrom)
+                put("returned_why", offer.returnedWhy)
+                put("idle_since_ms", offer.idleSince)
+                put("idle_from", offer.idleFrom)
+                put("zone_wait", offer.zoneWait)
+            }
+            db.update("offers", v, "started_ms = ?", arrayOf(startedMs.toString()))
+        }
+    }
+
+    override fun screen(atMs: Long, offerStartedMs: Long, kind: String, nodes: List<Node>) = write { db ->
+        val idCheck = Format.isIdCheck(nodes)
+        val mayShowId = !idCheck && Format.mayShowId(nodes)
+        db.insert("screens", null, ContentValues().apply {
+            put("at_ms", atMs); put("offer_started_ms", offerStartedMs)
+            put("kind", kind + if (idCheck) "_id_check_text_withheld" else if (mayShowId) "_numbers_hidden" else "")
+            put("nodes", Format.json(if (idCheck) Format.withoutText(nodes) else if (mayShowId) Format.hideNumbers(nodes) else nodes))
+        })
+    }
+
+    override fun click(atMs: Long, offerStartedMs: Long, node: Node) = write { db ->
+        db.insert("clicks", null, ContentValues().apply {
+            put("at_ms", atMs); put("offer_started_ms", offerStartedMs)
+            put("view_id", node.id); put("label", node.label); put("class", node.cls)
+        })
+    }
+
+    override fun stop(stop: Stop) {
+        val offset = TimeZone.getDefault().getOffset(stop.id) / 60_000
+        write { db ->
+            db.insertWithOnConflict("stops", null, ContentValues().apply {
+                put("id", stop.id); put("utc_offset_min", offset); put("kind", stop.kind)
+            }, SQLiteDatabase.CONFLICT_IGNORE)
+            val drop = stop.kind == "dropoff"
+            db.update("stops", ContentValues().apply {
+                put("offer_started_ms", stop.offerStartedMs)
+                put("pickup_id", stop.pickupId)
+                put("store", if (drop) null else stop.name)
+                put("street", stop.street)
+                put("unit", stop.unit)
+                put("building", stop.building)
+                put("city", stop.city)
+                put("customer_id", if (drop) Places.customerId(secret, stop) else null)
+                put("building_id", Places.buildingId(secret, stop))
+                put("due", stop.due)
+                put("near_ms", stop.nearMs)
+                put("arrived_ms", stop.arrivedMs)
+                put("arrived_by", stop.arrivedBy)
+                put("started_ms", stop.startedMs)
+                put("done_ms", stop.doneMs)
+                put("status", stop.status)
+                put("item_count", stop.itemCount)
+                put("handoff", stop.handoff)
+                put("calls", stop.calls)
+                put("texts", stop.texts)
+                put("customer_hint", stop.hint)
+                put("priority", if (stop.priority) 1 else 0)
+            }, "id = ?", arrayOf(stop.id.toString()))
+            if (drop && stop.name != null) person(db, stop.id, stop.name)
+            if (stop.instructions != null || stop.code != null) db.insertWithOnConflict("notes", null, ContentValues().apply {
+                put("stop_id", stop.id); put("instructions", stop.instructions); put("code", stop.code)
+            }, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    private fun person(db: SQLiteDatabase, stopId: Long, name: String) {
+        db.insertWithOnConflict("people", null, ContentValues().apply { put("stop_id", stopId); put("name", name) }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** [key] is the pickup, or the offer itself when the list was opened before accepting. */
+    override fun items(key: Long, offerStartedMs: Long, customer: String?, items: List<Item>) = write { db ->
+        db.delete("items", "stop_id = ?", arrayOf(key.toString()))
+        for (i in items) db.insert("items", null, ContentValues().apply {
+            put("stop_id", key); put("offer_started_ms", offerStartedMs); put("name", i.name); put("count", i.count); put("note", i.note); put("request", i.request)
+        })
+        if (customer != null) person(db, key, customer)
+    }
+
+    override fun message(atMs: Long, stopId: Long, who: String, support: Boolean, text: String) = write { db ->
+        db.insertWithOnConflict("messages", null, ContentValues().apply {
+            put("at_ms", atMs); put("stop_id", stopId); put("who", who); put("support", if (support) 1 else 0); put("text", text)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    override fun finalPay(offerStartedMs: Long, pay: FinalPay) = write { db ->
+        db.update("offers", ContentValues().apply {
+            put("final_cents", pay.totalCents)
+            pay.baseCents?.let { put("final_base_cents", it) }
+            pay.peakCents?.let { put("final_peak_cents", it) }
+            if (pay.baseCents != null) put("final_tip_cents", pay.totalCents - pay.baseCents - (pay.peakCents ?: 0))
+        }, "started_ms = ?", arrayOf(offerStartedMs.toString()))
+        if (pay.tips.isNotEmpty()) {
+            db.delete("tips", "source = 'summary' AND offer_started_ms = ?", arrayOf(offerStartedMs.toString()))
+            tips(db, "summary", offerStartedMs, null, null, pay.tips)
+        }
+    }
+
+    private fun tips(db: SQLiteDatabase, source: String, offer: Long?, dash: String?, position: Int?, tips: List<Tip>) =
+        tips.forEachIndexed { i, t -> db.insert("tips", null, ContentValues().apply {
+            put("source", source); put("offer_started_ms", offer); put("dash", dash); put("position", position)
+            put("line", i); put("store", t.store); put("cents", t.cents)
+        }) }
+
+    override fun earned(atMs: Long, page: DashPage, index: Int, row: Earned) = write { db ->
+        val f = SimpleDateFormat("MMM d, yyyy h:mm a", Locale.US)
+        val start = f.parse(page.date + " " + page.start)!!.time
+        val end = f.parse(page.date + " " + page.end)!!.time.let { if (it < start) it + 86_400_000L else it }
+        val first = ContentValues().apply {
+            put("dash", page.key); put("position", index); put("first_total_cents", row.totalCents); put("first_seen_ms", atMs)
+        }
+        db.insertWithOnConflict("earnings", null, first, SQLiteDatabase.CONFLICT_IGNORE)
+        val offer = offerFor(db, row, start, end)
+        db.execSQL("UPDATE earnings SET dash_start_ms = ?, dash_end_ms = ?, title = ?, total_cents = ?, seen_ms = ?, " +
+            "doordash_cents = COALESCE(?, doordash_cents), base_cents = COALESCE(?, base_cents), peak_cents = COALESCE(?, peak_cents), " +
+            "tip_cents = COALESCE(?, tip_cents), offer_started_ms = COALESCE(?, offer_started_ms) WHERE dash = ? AND position = ?",
+            arrayOf(start, end, row.title, row.totalCents, atMs, row.payCents, row.baseCents, row.peakCents, row.tipCents, offer, page.key, index))
+        if (row.tips.isNotEmpty()) {
+            db.execSQL("DELETE FROM tips WHERE source = 'earnings' AND dash = ? AND position = ?", arrayOf(page.key, index))
+            tips(db, "earnings", offer, page.key, index, row.tips)
+        }
+        if (offer != null) db.update("offers", ContentValues().apply {
+            put("final_cents", row.totalCents)
+            row.baseCents?.let { put("final_base_cents", it) }
+            row.peakCents?.let { put("final_peak_cents", it) }
+            row.tipCents?.let { put("final_tip_cents", it) }
+        }, "started_ms = ?", arrayOf(offer.toString()))
+    }
+
+    /** The logged offer this pay belongs to, only when exactly one accepted offer in that dash fits. */
+    private fun offerFor(db: SQLiteDatabase, row: Earned, start: Long, end: Long): Long? {
+        fun plain(s: String) = s.substringBefore(" (").substringBefore("(").lowercase().filter { it.isLetterOrDigit() }
+        val stores = row.title.split(", ").map { plain(it) }.filter { it.length >= 3 }
+        val fits = ArrayList<Long>()
+        db.rawQuery("SELECT started_ms, store FROM offers WHERE started_ms BETWEEN ? AND ? AND outcome_guess IN ('accepted', 'likely_accepted')",
+            arrayOf((start - 60_000).toString(), (end + 60_000).toString())).use { c ->
+            while (c.moveToNext()) {
+                val names = (c.getString(1) ?: "").split(" + ").map { plain(it) }.filter { it.length >= 3 }
+                if (names.size == stores.size && names.isNotEmpty() && names.all { n -> stores.any { it.startsWith(n) || n.startsWith(it) } }) fits.add(c.getLong(0))
+            }
+        }
+        return fits.singleOrNull()
+    }
+
+    private fun rows(sql: String, vararg args: String): List<Row> = readableDatabase.rawQuery(sql, arrayOf(*args)).use { c ->
+        val out = ArrayList<Row>()
+        while (c.moveToNext()) out.add((0 until c.columnCount).associate { c.getColumnName(it) to (if (c.isNull(it)) null else c.getString(it)) })
+        out
+    }
+
+    /** Gathers everything saved about an offer, or about a delivery whose offer is unknown. */
+    fun job(offerMs: Long, stopId: Long): Job? {
+        val id = if (offerMs != 0L) offerMs else rows("SELECT offer_started_ms FROM stops WHERE id = ?", "$stopId").firstOrNull()?.get("offer_started_ms")?.toLongOrNull() ?: 0L
+        val offer = rows("SELECT * FROM offers WHERE started_ms = ?", "$id").firstOrNull()
+        val stops = if (offer != null) rows("SELECT * FROM stops WHERE offer_started_ms = ? ORDER BY id", "$id") else rows("SELECT * FROM stops WHERE id = ?", "$stopId")
+        if (offer == null && stops.isEmpty()) return null
+        val ids = stops.mapNotNull { it["id"] }
+        val people = HashMap<String, String>(); val notes = HashMap<String, Row>(); val messages = ArrayList<Row>(); val visits = HashMap<String, Int>()
+        for (s in ids) {
+            rows("SELECT name FROM people WHERE stop_id = ?", s).firstOrNull()?.get("name")?.let { people[s] = it }
+            rows("SELECT * FROM notes WHERE stop_id = ?", s).firstOrNull()?.let { notes[s] = it }
+            messages += rows("SELECT * FROM messages WHERE stop_id = ? ORDER BY at_ms", s)
+        }
+        for (c in stops.mapNotNull { it["customer_id"] }.distinct())
+            visits[c] = rows("SELECT COUNT(*) AS n FROM stops WHERE kind = 'dropoff' AND customer_id = ?", c)[0]["n"]!!.toInt()
+        // Items opened before accepting belong to the offer; after pickup the store's own list replaces them.
+        var items = ids.flatMap { rows("SELECT * FROM items WHERE stop_id = ? ORDER BY id", it) }
+        val before = rows("SELECT * FROM items WHERE stop_id = ? ORDER BY id", "$id")
+        if (items.isEmpty() && stops.isEmpty()) items = before
+        val last = stops.filter { it["kind"] == "dropoff" }.mapNotNull { it["done_ms"]?.toLongOrNull() }.maxOrNull()
+        return Job(offer, stops, people, notes, items, messages,
+            rows("SELECT * FROM tips WHERE offer_started_ms = ? ORDER BY rowid", "$id"),
+            rows("SELECT * FROM earnings WHERE offer_started_ms = ?", "$id").firstOrNull(),
+            offer?.get("returned_from_ms")?.let { rows("SELECT * FROM offers WHERE started_ms = ?", it).firstOrNull() },
+            last?.let { rows("SELECT started_ms FROM offers WHERE idle_since_ms = ? AND idle_from LIKE 'dropoff%' ORDER BY started_ms LIMIT 1", "$it").firstOrNull()?.get("started_ms")?.toLongOrNull() },
+            visits, count("SELECT id FROM screens", id, stops), count("SELECT id FROM clicks", id, stops))
+    }
+
+    private fun window(offerMs: Long, stops: List<Row>): Pair<Long, Long> {
+        val from = if (offerMs != 0L) offerMs else stops.minOf { it["id"]!!.toLong() }
+        val ended = rows("SELECT ended_ms FROM offers WHERE started_ms = ?", "$from").firstOrNull()?.get("ended_ms")?.toLongOrNull() ?: from
+        val done = stops.flatMap { listOf(it["id"], it["arrived_ms"], it["done_ms"]) }.mapNotNull { it?.toLongOrNull() }.maxOrNull()
+        // After the last drop-off, the pay summary follows within a few seconds.
+        return from to (done?.let { it + 20_000 } ?: ended)
+    }
+
+    private fun count(select: String, offerMs: Long, stops: List<Row>): Int {
+        val (a, b) = window(offerMs, stops)
+        return rows(select.replace("SELECT id", "SELECT COUNT(*) AS n") + " WHERE at_ms BETWEEN ? AND ?", "$a", "$b")[0]["n"]!!.toInt()
+    }
+
+    fun unusedText(offerMs: Long, stopId: Long, sections: List<Section>): List<Field> {
+        val j = job(offerMs, stopId) ?: return emptyList()
+        val (a, b) = window(j.offer?.get("started_ms")?.toLongOrNull() ?: 0L, j.stops)
+        val seen = LinkedHashSet<Node>()
+        for (r in rows("SELECT id FROM screens WHERE at_ms BETWEEN ? AND ? ORDER BY id", "$a", "$b"))
+            for (n in nodes(rows("SELECT nodes FROM screens WHERE id = ?", r["id"]!!)[0]["nodes"] ?: "[]")) if (n.label.isNotEmpty()) seen.add(Node(n.id, n.label))
+        return Detail.unused(seen.toList(), sections)
+    }
+
+    fun setDifficulty(stopId: Long, value: String?) = write { db ->
+        db.update("stops", ContentValues().apply {
+            put("difficulty", value)
+            put("difficulty_marked_ms", if (value == null) null else System.currentTimeMillis())
+        }, "id = ?", arrayOf(stopId.toString()))
+    }
+
+    fun recentDrops(limit: Int): List<DropRow> = readableDatabase.rawQuery(Schema.DROPS, arrayOf(limit.toString())).use { c ->
+        val out = ArrayList<DropRow>()
+        while (c.moveToNext()) out.add(DropRow(c.getLong(0), c.getString(1), c.getString(2),
+            if (c.isNull(3) || c.isNull(4)) null else (c.getLong(4) - c.getLong(3)) / 1000, c.getString(5), c.getInt(7)))
+        out
+    }
+
+    /** Notification or pop-up message text from the Dasher app. */
+    fun notice(atMs: Long, kind: String, text: String) = write { db ->
+        db.insert("notices", null, ContentValues().apply { put("at_ms", atMs); put("kind", kind); put("text", text) })
+    }
+
+    /** When logging started, stopped or lost sight of Dasher. */
+    fun health(atMs: Long, event: String, detail: String? = null) = write { db ->
+        db.insert("health", null, ContentValues().apply { put("at_ms", atMs); put("event", event); put("detail", detail) })
+    }
+
+    fun setDecision(startedMs: Long, decision: String?) = write { db ->
+        db.update("offers", ContentValues().apply {
+            put("decision", decision)
+            put("decision_marked_ms", if (decision == null) null else System.currentTimeMillis())
+        }, "started_ms = ?", arrayOf(startedMs.toString()))
+    }
+
+    fun deleteScreens() = write { db ->
+        db.delete("screens", null, null); db.delete("clicks", null, null); db.delete("notices", null, null); db.execSQL("VACUUM")
+    }
+
+    fun recentOffers(limit: Int): List<OfferRow> =
+        readableDatabase.rawQuery(Schema.RECENT, arrayOf(limit.toString())).use { c ->
+            val out = ArrayList<OfferRow>()
+            while (c.moveToNext()) out.add(OfferRow(
+                c.getLong(0), if (c.isNull(1)) null else c.getInt(1),
+                if (c.isNull(2)) null else c.getDouble(2), c.getString(3), c.getString(4),
+                if (c.isNull(5)) null else c.getInt(5), c.getString(6),
+                if (c.isNull(7)) null else c.getInt(7), if (c.isNull(8)) null else c.getInt(8),
+                if (c.isNull(9)) null else c.getInt(9),
+            ))
+            out
+        }
+
+    fun count(table: String): Long =
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM $table", null).use { it.moveToFirst(); it.getLong(0) }
+
+    /** Writes a zip holding the CSV files and screens.jsonl. */
+    fun export(out: OutputStream) = ZipOutputStream(out).use { zip ->
+        fun file(name: String, body: ((String) -> Unit) -> Unit) {
+            zip.putNextEntry(ZipEntry(name))
+            body { line -> zip.write((line + "\n").toByteArray(Charsets.UTF_8)) }
+            zip.closeEntry()
+        }
+        file("offers.csv") { line ->
+            line(Schema.OFFER_HEADER)
+            each(Schema.OFFERS) { c ->
+                val off = c.getInt(1)
+                line(Format.csv(listOf(utc(c.getLong(0)), local(c.getLong(0), off)) +
+                    (0 until c.columnCount).map { c.getString(it) }))
+            }
+        }
+        file("clicks.csv") { line ->
+            line("at_utc,at_ms,offer_started_ms,view_id,label,class")
+            each(Schema.CLICKS) { c -> line(Format.csv(listOf(utc(c.getLong(0))) + (0 until c.columnCount).map { c.getString(it) })) }
+        }
+        file("stops.csv") { line ->
+            line(Schema.STOP_HEADER)
+            each(Schema.STOPS) { c ->
+                line(Format.csv(listOf(utc(c.getLong(0)), local(c.getLong(0), c.getInt(1))) + (0 until c.columnCount).map { c.getString(it) }))
+            }
+        }
+        for ((name, header, sql) in listOf(
+            Triple("customers.csv", Schema.CUSTOMER_HEADER, Schema.CUSTOMERS),
+            Triple("earnings.csv", Schema.EARNINGS.substringAfter("SELECT ").substringBefore(" FROM").replace(", ", ","), Schema.EARNINGS),
+            Triple("tips.csv", "source,offer_started_ms,dash,position,store,cents", Schema.TIPS),
+            Triple("items.csv", "stop_id,offer_started_ms,name,count,request,note", Schema.ITEMS),
+        )) file(name) { line ->
+            line(header)
+            each(sql) { c -> line(Format.csv((0 until c.columnCount).map { c.getString(it) })) }
+        }
+        for ((name, header, sql) in listOf(
+            Triple("messages.csv", "at_utc,at_ms,stop_id,who,support,text", Schema.MESSAGES),
+            Triple("notices.csv", "at_utc,at_ms,kind,text", Schema.NOTICES),
+            Triple("health.csv", "at_utc,at_ms,event,detail", Schema.HEALTH),
+        )) file(name) { line ->
+            line(header)
+            each(sql) { c -> line(Format.csv(listOf(utc(c.getLong(0))) + (0 until c.columnCount).map { c.getString(it) })) }
+        }
+        file("screens.jsonl") { line ->
+            // Read one at a time: a single long screen could overflow a shared cursor.
+            val ids = ArrayList<Long>()
+            each("SELECT id FROM screens ORDER BY id") { ids.add(it.getLong(0)) }
+            for (id in ids) readableDatabase.rawQuery(Schema.SCREEN, arrayOf(id.toString())).use { c ->
+                if (c.moveToFirst()) line("{\"at_utc\":\"${utc(c.getLong(0))}\",\"at_ms\":${c.getLong(0)}," +
+                    "\"offer_started_ms\":${c.getString(1)},\"kind\":\"${c.getString(2)}\",\"nodes\":${c.getString(3)}}")
+            }
+        }
+    }
+
+    private fun each(sql: String, row: (Cursor) -> Unit) =
+        readableDatabase.rawQuery(sql, null).use { c -> while (c.moveToNext()) row(c) }
+
+    private fun utc(ms: Long) = fmt("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", TimeZone.getTimeZone("UTC"), ms)
+    private fun local(ms: Long, offsetMin: Int): String =
+        fmt("yyyy-MM-dd HH:mm:ss", TimeZone.getTimeZone("UTC"), ms + offsetMin * 60_000L)
+    private fun fmt(p: String, z: TimeZone, ms: Long) =
+        SimpleDateFormat(p, Locale.US).apply { timeZone = z }.format(Date(ms))
+
+    companion object {
+        /** Raise this when the reader improves, so saved screens are read again. */
+        private const val READER = 7
+        @Volatile private var instance: Store? = null
+        fun get(context: Context): Store = instance ?: synchronized(this) {
+            instance ?: Store(context.applicationContext).also { instance = it }
+        }
+    }
+}

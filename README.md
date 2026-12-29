@@ -1,0 +1,66 @@
+# Dash Logger 0.4.3
+
+Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. Read-only, with no internet or location permission.
+
+## Install on the A16
+
+1. On the phone, open the [direct download](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger.apk), then open the downloaded file. To update, export first, then install over the old version without uninstalling.
+2. If Android blocks it, allow installs from the browser. If Auto Blocker stops it, turn that off (Settings > Security and privacy) and turn it back on afterward.
+3. Open Dash Logger and tap **Turn on in Accessibility settings** > Installed apps > Dash Logger.
+4. If the switch is greyed out: Settings > Apps > Dash Logger > three-dot menu > **Allow restricted settings**, then try again.
+5. Settings > Apps > Dash Logger > Battery > **Unrestricted**.
+
+Open the Dasher app, then return to Dash Logger. "Dasher app last read" should show the current time.
+
+## Detail page
+
+Tap an offer or a delivery to see everything saved about it. Every page has the same sections and labels in the same order. A dash means Dasher never showed it, and * means the app worked it out. **Not used yet** lists other text from the same job, by Dasher's internal name, with repeats merged.
+
+## What the export holds
+
+- `offers.csv`: one row per offer.
+  - `started_ms` / `started_utc` / `started_local`: when it was first seen. `started_ms` is UTC milliseconds; use it to match your location log.
+  - `last_seen_ms`, `ended_ms`: last time it was visible, and when it was noticed gone.
+  - `end_reason`: `screen_changed`, `replaced` or `dasher_not_visible`. **This is not your decision.**
+  - `decision`: what you marked by hand.
+  - `outcome_guess`: the app's own reading, kept separate from yours. `declined`, `timed_out`, `likely_accepted` or `unclear`. Only `declined` has been checked against a real offer.
+  - `store` / `store_address`: for a stacked offer, every store is listed, joined with ` + `.
+  - `seconds_left`: time left on the countdown when the offer went away. `countdown_start` is the first value seen.
+  - `decline_prompts`: how many times the "Are you sure?" pop-up opened. `decline_note` and `acceptance_rate` come from it.
+  - `found_by`: `layout` is the current Dasher screen (tested with 8.114.0), `id` an older one, `text` a last-resort check.
+- `stops.csv`: one row per pickup and drop-off.
+  - `arrived_ms`: for a store, your "Arrived at store" tap. For a drop-off, when Dasher first said "Arriving soon". `done_ms` is "Confirm pickup", or when the drop-off was finished. `seconds_at_stop` is the difference.
+  - `customer_id` is made from street, apartment and ZIP with a secret key kept on the phone. `building_id` leaves out the apartment.
+  - `instructions` for a store are its parking and entry directions. `priority` is 1 if DoorDash support called it a priority customer.
+  - `offer_started_ms` matches `offers.csv`. `pickup_id` is the pickup a drop-off came from.
+- `customers.csv`: visits, average time and difficulty for each customer ID.
+- `items.csv`: order items. `note` is everything shown under the item, mostly menu choices. `request` is only what the customer wrote. `stop_id` is the pickup, or the offer if you opened the list before accepting.
+- `tips.csv`: tip per store. `summary` comes from the end-of-delivery screen, `earnings` from the dash's page in Earnings.
+- `earnings.csv`: pay for each offer on a dash's page in Earnings, newest first. `first_total_cents` is the total when first seen, so a difference from `total_cents` means the pay changed later. `offer_started_ms` is filled only when exactly one logged offer fits.
+- `messages.csv`: chat text. `support` is 1 for DoorDash support.
+- New in `offers.csv`: `outcome_guess` can be `accepted` (confirmed by the pickup screen); `returned_from_ms` and `returned_why` when an offer came back; `idle_since_ms` is when your last drop-off ended, or when you started waiting; `final_cents`, `final_base_cents` and `final_peak_cents` come from the end-of-delivery summary.
+- `screens.jsonl`: the last screen before the offer (`before`), the offer, its final frame (`offer_last`), and new screens for 2 minutes after (`after`).
+  With **Save every Dasher screen** on, everything else is saved as `other`, with no offer attached.
+  - Per element: `id` internal name, `t` text, `desc` description, `c` type, `d` nesting, `click`, `off` (disabled), `hidden`.
+  - Extra details when Dasher provides them: `box` position in pixels (left, top, right, bottom), `range` progress, `selected`, `checked`, `state`, `pane`, `title` (window), `hint`, `error`, `heading`, `tip`, `list`, `item`, `actions`.
+  - `input` marks a typing box. What is typed there is never saved.
+- `notices.csv`: text of Dasher notifications and short pop-up messages.
+- `health.csv`: when logging started or stopped, when Dasher appeared or went away, and the Dasher version. `not_running_since` means the logger was paused, usually because the phone was asleep; `detail` is the time it last ran.
+- `clicks.csv`: taps the Dasher app reported. It may be empty; not every app reports them.
+
+## Privacy
+
+This version does not mask anything. Exports can include gate codes, instructions and messages beside full addresses, so keep them private. Saved screens and exports **contain customer names and addresses**. On the ID-checking screen itself, recognized by its view IDs, the words are dropped and the layout is kept. If a screen only *talks* about scanning an ID, the words are kept and dates and long numbers become `[hidden]`. Offers are always saved in full. **Delete saved screens** removes the screens, taps and notifications but keeps your offers, deliveries, addresses, instructions and messages.
+
+## Known limits
+
+- It cannot read an offer unless the Dasher app is on screen. It may still log the notification.
+- Messages you have already sent can appear on screen as ordinary text, so they are saved like anything else on screen.
+- Taps on Accept and Decline are not reported by the Dasher app.
+- Declines and accepts have been checked against real offers. Timeouts have not.
+- If the app is stopped mid-delivery, that delivery may be split or incomplete.
+- Customer chat and gate codes have only been tested with made-up examples.
+
+## Building it yourself
+
+Open this folder in Android Studio. The included APK was built with command-line tools, so the Android Studio setup has not been tested. The signing key is private and not in this repository, so your own build will not install over the published APK.

@@ -1,0 +1,11 @@
+*.csv
+*.db
+*.jks
+*.jsonl
+*.keystore
+*.zip
+.gradle/
+.idea/
+build/
+local.properties
+signing.properties
