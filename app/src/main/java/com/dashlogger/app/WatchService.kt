@@ -18,7 +18,11 @@ class WatchService : AccessibilityService() {
     private lateinit var tracker: Tracker
     private var queuedFor = 0L
     private var ready = false
-    private val overlay by lazy { Overlay(this) }
+    private val overlay by lazy {
+        Overlay(this, Spot(prefs.getFloat(PLACE_X, Spot.START.x), prefs.getFloat(PLACE_Y, Spot.START.y))) {
+            prefs.edit().putFloat(PLACE_X, it.x).putFloat(PLACE_Y, it.y).apply()
+        }
+    }
     private var previewUntil = 0L
     private val glance by lazy {
         val start = prefs.getLong(SHIFT_START, 0)
@@ -147,21 +151,26 @@ class WatchService : AccessibilityService() {
 
     private fun put(text: String?) {
         val was = overlay.showing
-        try { overlay.show(text, prefs.getInt(PLACE, DEFAULT_PLACE)) } catch (e: Exception) {
+        try { overlay.show(text) } catch (e: Exception) {
             android.util.Log.e("DashLogger", "overlay failed", e)
             store.health(System.currentTimeMillis(), "overlay_failed", e.toString().take(200))
         }
         if (!was && overlay.showing) { handler.removeCallbacks(lookout); handler.postDelayed(lookout, LOOKOUT_MS) }
     }
 
-    /** Shows a sample for a few seconds, to help you place it. */
-    fun preview() {
+    /** Shows a sample to drag into place. It goes away on its own. */
+    fun preview(reset: Boolean = false) {
+        if (reset) overlay.reset()
         previewUntil = System.currentTimeMillis() + PREVIEW_MS
         put("Offer  $1.77/mi  \u2022  est. $26/hr")
         handler.removeCallbacks(endPreview)
         handler.postDelayed(endPreview, PREVIEW_MS)
     }
-    private val endPreview = Runnable { overlay.hide() }
+    private val endPreview = object : Runnable {
+        override fun run() {
+            if (overlay.dragging) { previewUntil = System.currentTimeMillis() + LOOKOUT_MS * 3; handler.postDelayed(this, LOOKOUT_MS * 2) } else overlay.hide()
+        }
+    }
 
     /** Dasher is the app in front, and the phone is unlocked. */
     private fun dasherInFront(): Boolean {
@@ -243,16 +252,16 @@ class WatchService : AccessibilityService() {
         const val LAST_SEEN = "last_seen"
         const val EVERYTHING = "everything"
         const val OVERLAY = "overlay"
-        const val PLACE = "overlay_place"
-        const val DEFAULT_PLACE = 24
         /** The service while it is on, so the app can show a preview. */
         var running: WatchService? = null
             private set
+        private const val PLACE_X = "overlay_x"
+        private const val PLACE_Y = "overlay_y"
         private const val SHIFT_START = "shift_start"
         private const val SHIFT_CENTS = "shift_cents"
         private const val SHIFT_SEEN = "shift_seen"
         private const val LOOKOUT_MS = 1_000L
-        private const val PREVIEW_MS = 4_000L
+        private const val PREVIEW_MS = 10_000L
         private const val LAST_ALIVE = "last_alive"
         private const val SETTLE_MS = 200L
         private const val POLL_MS = 1_000L

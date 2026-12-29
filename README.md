@@ -1,4 +1,4 @@
-# Dash Logger 0.6
+# Dash Logger 0.6.1
 
 Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. It never taps or changes anything in Dasher, and has no internet or location permission.
 
@@ -18,7 +18,7 @@ Tap an offer or a delivery to see everything saved about it. Every page has the 
 
 ## Pay overlay
 
-A small label over Dasher. It ignores touches. Turn it off or move it on the main page.
+A small label over Dasher. Drag it anywhere. Keep it off Accept and Decline, because it catches taps that land on it. Turn it off or reset its position on the main page.
 
 - **Offer**: pay per mile and estimated pay per hour, from Dasher's own pay, distance and time.
 - **Shift**: this dash's total divided by time since it began, waiting included. Dasher adds a delivery's pay when it ends, so the rate falls during a delivery. After joining partway through a dash, it appears once the next delivery summary shows the online time.

@@ -222,6 +222,7 @@ fun main() {
         listOf("Offer", "Offer: decline prompt", "Waiting for offers", "Pickup: overview", "Drop-off: overview", "Delivery summary", "Unassign: reason", "Unassign: confirmed"))
     check("new screen", Catalog.name(listOf(n("Something else 12"))) == "New: Something else #")
     // The pay overlay.
+    check("dragging stays on screen", Spot(0.9f, -1f).inside(400, 100, 1000, 2000) == Spot(0.3f, 0f) && Spot(-0.1f, 0.99f).inside(400, 100, 1000, 2000) == Spot(-0.1f, 0.95f))
     Glance().let { g ->
         fun wait(total: String) = total.map { n("$it") } + n("This dash") + n("Finding offers") + n("Zone offer wait")
         val drive = atStore.take(5) + i("stepDistance", "200 ft") + i("bottom_sheet_eta_v2", "5:00 pm")

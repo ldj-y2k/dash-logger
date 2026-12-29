@@ -2,6 +2,17 @@ package com.dashlogger.app
 
 import java.util.Locale
 
+/** Where the label sits, as parts of the screen: [x] is its middle's distance from the center, [y] its top. */
+data class Spot(val x: Float, val y: Float) {
+    /** Keeps the whole label on screen. */
+    fun inside(width: Int, height: Int, screenWidth: Int, screenHeight: Int): Spot {
+        val side = Math.max(0f, (screenWidth - width) / 2f / screenWidth)
+        val low = Math.max(0f, (screenHeight - height).toFloat() / screenHeight)
+        return Spot(x.coerceIn(-side, side), y.coerceIn(0f, low))
+    }
+    companion object { val START = Spot(0f, 0.24f) }
+}
+
 /** Money earned this dash and when it began. */
 data class Shift(val startMs: Long, val cents: Int, val seenMs: Long)
 

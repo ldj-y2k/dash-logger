@@ -68,12 +68,9 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(WatchService.OVERLAY, on).apply(); if (on) preview() }
         })
         body.addView(text("Offers: pay per mile and estimated pay per hour. Between offers: pay per hour for this dash, waiting included. " +
-            "Hidden from \"Arrived at store\" until the delivery screen appears.", 14f))
+            "Hidden from \"Arrived at store\" until the delivery screen appears. Drag the label to move it, but keep it off Accept and Decline: it catches taps that land on it.", 14f))
         body.addView(LinearLayout(this).apply {
-            for ((label, step) in listOf("Move up" to -3, "Move down" to 3)) addView(button(label) {
-                prefs.edit().putInt(WatchService.PLACE, (prefs.getInt(WatchService.PLACE, WatchService.DEFAULT_PLACE) + step).coerceIn(3, 90)).apply()
-                preview()
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            for ((label, reset) in listOf("Show a sample" to false, "Reset position" to true)) addView(button(label) { preview(reset) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         })
         body.addView(button("Screen types") { startActivity(Intent(this, DetailActivity::class.java).putExtra(DetailActivity.TYPES, true)) })
         body.addView(button("Export") { startExport() })
@@ -90,9 +87,9 @@ class MainActivity : Activity() {
         offers.forEach { body.addView(offerView(it)) }
     }
 
-    private fun preview() {
+    private fun preview(reset: Boolean = false) {
         val s = WatchService.running
-        if (s != null) s.preview() else Toast.makeText(this, "Turn logging on to see the overlay.", Toast.LENGTH_SHORT).show()
+        if (s != null) s.preview(reset) else Toast.makeText(this, "Turn logging on to see the overlay.", Toast.LENGTH_SHORT).show()
     }
 
     private fun offerView(o: OfferRow): View {
