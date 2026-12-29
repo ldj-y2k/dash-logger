@@ -69,6 +69,7 @@ class WatchService : AccessibilityService() {
         store.catchUp()
         // Pick up any delivery already underway before reading the screen.
         store.underway { stops, people, offers -> handler.post { tracker.resume(stops, people, offers); glance.resume(stops.any { it.kind == "pickup" && it.arrivedMs != null }); ready = true; schedule(SETTLE_MS) } }
+        store.shiftSoFar { s -> handler.post { if (s != null && s.seenMs > (glance.shift?.seenMs ?: 0L)) glance.shift = s } }
         handler.removeCallbacks(alive)
         lastAlive = 0
         alive.run()
@@ -146,12 +147,25 @@ class WatchService : AccessibilityService() {
         // Read every frame even when the overlay is off, so the shift total is right when it is turned on.
         val text = glance.frame(now, nodes)
         if (now < previewUntil) return
-        put(if (prefs.getBoolean(OVERLAY, true) && dasherInFront()) text else null)
+        val on = prefs.getBoolean(OVERLAY, true); val front = dasherInFront()
+        put(if (on && front) text else null)
+        if (!failed) note(if (overlay.showing) "showing" else if (!on) "off" else if (!front) "hidden, Dasher not in front" else "hidden on \u201c${glance.lastType}\u201d")
+    }
+
+    private var failed = false
+    private var lastNote = ""
+    /** Kept for the main page, so a missing label explains itself. */
+    private fun note(s: String) {
+        if (s == lastNote) return
+        lastNote = s
+        prefs.edit().putString(OVERLAY_NOTE, s).putLong(OVERLAY_NOTE_AT, System.currentTimeMillis()).apply()
     }
 
     private fun put(text: String?) {
         val was = overlay.showing
-        try { overlay.show(text) } catch (e: Exception) {
+        try { overlay.show(text); failed = false } catch (e: Exception) {
+            failed = true
+            note("failed: ${e.toString().take(120)}")
             android.util.Log.e("DashLogger", "overlay failed", e)
             store.health(System.currentTimeMillis(), "overlay_failed", e.toString().take(200))
         }
@@ -252,6 +266,8 @@ class WatchService : AccessibilityService() {
         const val LAST_SEEN = "last_seen"
         const val EVERYTHING = "everything"
         const val OVERLAY = "overlay"
+        const val OVERLAY_NOTE = "overlay_note"
+        const val OVERLAY_NOTE_AT = "overlay_note_at"
         /** The service while it is on, so the app can show a preview. */
         var running: WatchService? = null
             private set

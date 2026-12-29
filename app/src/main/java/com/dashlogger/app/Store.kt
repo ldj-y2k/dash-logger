@@ -426,6 +426,19 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         ready(stops, people, offers)
     }
 
+    /** Works out the current dash from saved screens, for an overlay that has just started. */
+    fun shiftSoFar(ready: (Shift?) -> Unit) = io.execute {
+        var found: Shift? = null
+        try {
+            val g = Glance()
+            for (r in rows("SELECT id, at_ms FROM screens WHERE at_ms > ? AND type IN ('Waiting for offers', 'Delivery summary', 'Dash menu', 'Home') ORDER BY at_ms, id",
+                "${System.currentTimeMillis() - 12 * 3_600_000L}"))
+                g.frame(r["at_ms"]!!.toLong(), nodes(rows("SELECT nodes FROM screens WHERE id = ?", r["id"]!!)[0]["nodes"] ?: "[]"))
+            found = g.shift
+        } catch (e: Exception) { android.util.Log.e("DashLogger", "shift lookup failed", e) }
+        ready(found)
+    }
+
     /** Every kind of Dasher screen met so far, and the ones still to come. */
     fun screenTypes(): List<Section> {
         val when_ = SimpleDateFormat("EEE MMM d, h:mm a", Locale.US)

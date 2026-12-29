@@ -50,6 +50,7 @@ class MainActivity : Activity() {
         })
         val prefs = getSharedPreferences(WatchService.PREFS, Context.MODE_PRIVATE)
         val seen = getSharedPreferences(WatchService.PREFS, Context.MODE_PRIVATE).getLong(WatchService.LAST_SEEN, 0)
+        body.addView(text("Version " + packageManager.getPackageInfo(packageName, 0).versionName, 14f))
         body.addView(text("Dasher app last read: " + if (seen == 0L) "never" else time(seen), 14f))
         body.addView(text(counts, 14f))
         body.addView(button(if (on) "Accessibility settings" else "Turn on in Accessibility settings") {
@@ -69,6 +70,9 @@ class MainActivity : Activity() {
         })
         body.addView(text("Offers: pay per mile and estimated pay per hour. Between offers: pay per hour for this dash, waiting included. " +
             "Hidden from \"Arrived at store\" until the delivery screen appears. Drag the label to move it, but keep it off Accept and Decline: it catches taps that land on it.", 14f))
+        prefs.getString(WatchService.OVERLAY_NOTE, null)?.let {
+            body.addView(text("Overlay on Dasher: $it (since ${time(prefs.getLong(WatchService.OVERLAY_NOTE_AT, 0))})", 14f))
+        }
         body.addView(LinearLayout(this).apply {
             for ((label, reset) in listOf("Show a sample" to false, "Reset position" to true)) addView(button(label) { preview(reset) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         })

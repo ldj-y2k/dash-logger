@@ -1,10 +1,12 @@
-# Dash Logger 0.6.1
+# Dash Logger 0.6.2
+
+## [Download dash-logger-0.6.2.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.6.2.apk)
 
 Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. It never taps or changes anything in Dasher, and has no internet or location permission.
 
 ## Install on the A16
 
-1. On the phone, open the [direct download](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger.apk), then open the downloaded file. To update, export first, then install over the old version without uninstalling.
+1. On the phone, tap the download link above, then open the downloaded file. The main page of the app shows which version is installed. To update, export first, then install over the old version without uninstalling.
 2. If Android blocks it, allow installs from the browser. If Auto Blocker stops it, turn that off (Settings > Security and privacy) and turn it back on afterward.
 3. Open Dash Logger and tap **Turn on in Accessibility settings** > Installed apps > Dash Logger.
 4. If the switch is greyed out: Settings > Apps > Dash Logger > three-dot menu > **Allow restricted settings**, then try again.
@@ -21,7 +23,7 @@ Tap an offer or a delivery to see everything saved about it. Every page has the 
 A small label over Dasher. Drag it anywhere. Keep it off Accept and Decline, because it catches taps that land on it. Turn it off or reset its position on the main page.
 
 - **Offer**: pay per mile and estimated pay per hour, from Dasher's own pay, distance and time.
-- **Shift**: this dash's total divided by time since it began, waiting included. Dasher adds a delivery's pay when it ends, so the rate falls during a delivery. After joining partway through a dash, it appears once the next delivery summary shows the online time.
+- **Shift**: this dash's total divided by time since it began, waiting included. Dasher adds a delivery's pay when it ends, so the rate falls during a delivery. It shows —/hr until there is a rate. If the logger starts partway through a dash, it works out the shift from saved screens, or from the next delivery summary. The main page says why the label is hidden.
 - **Hidden** from "Arrived at store" until the delivery screen appears, and on every screen not known to be safe: help, chat, camera, drop-off steps and anything unrecognized. An offer that arrives while you are at a store still shows its rate.
 
 ## Screen types

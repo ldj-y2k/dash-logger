@@ -27,6 +27,9 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
     private var blankSince = 0L
     private var candidate: Pair<Int, Long>? = null
     private var awayFromDash = false
+    /** When the dash began, by Dasher's online time, until a settled total can go with it. */
+    private var began: Long? = null
+    var lastType = ""; private set
 
     /** For a logger that restarts while you are at a store. */
     fun resume(atStore: Boolean) { inStore = inStore || atStore }
@@ -39,6 +42,7 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
         var type = Catalog.name(nodes)
         // Looking ahead at a later stop is not the same as being on the way to it.
         if (type == "Drop-off: overview" && LegReader.read(nodes)?.kind != "dropoff") type = "Later stop"
+        lastType = type
         earned(now, type, nodes)
         when {
             type == "Waiting for offers" || type == "Drop-off: driving" || type == "Drop-off: overview" -> inStore = false
@@ -68,10 +72,12 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
         return if (parts.isEmpty()) null else "Offer  " + parts.joinToString("  \u2022  ")
     }
 
-    private fun shiftRate(now: Long): String? {
-        val s = shift ?: return null
+    /** A dash stands in until there is a rate, so a missing label always means it is hidden. */
+    private fun shiftRate(now: Long): String {
+        val none = "Shift  \u2014/hr"
+        val s = shift ?: return none
         val ms = now - s.startMs
-        if (s.cents == 0 || ms < MIN_MS || now - s.seenMs > STALE_MS) return null
+        if (s.cents == 0 || ms < MIN_MS || now - s.seenMs > STALE_MS) return none
         return "Shift  " + money(s.cents * 3_600_000.0 / ms) + "/hr"
     }
 
@@ -79,8 +85,10 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
 
     /** Reads the dash total, and the online time when Dasher gives it. */
     private fun earned(now: Long, type: String, nodes: List<Node>) {
-        if (type == "Home") { awayFromDash = true; candidate = null; return }
+        if (type == "Home") { awayFromDash = true; candidate = null; began = null; return }
         val ls = nodes.map { it.label }.filter { it.isNotEmpty() }
+        val time = if (type == "Delivery summary") ls.getOrNull(ls.indexOf("Total online time") + 1)?.let { online(it) } else null
+        if (time != null) began = now - time
         val cents = when (type) {
             "Waiting for offers" -> ls.indexOf("This dash").takeIf { it > 0 }?.let { i -> ls.take(i).takeLastWhile { DIGIT.matches(it) }.joinToString("") }
             "Delivery summary" -> ls.drop(ls.indexOf("This dash so far") + 1).takeWhile { DIGIT.matches(it) }.joinToString("")
@@ -92,16 +100,16 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
         if (c == null || c.first != cents) { candidate = cents to now; if (cents != shift?.cents || awayFromDash) return }
         val since = candidate!!.second
         val old = shift
-        val online = if (type == "Delivery summary") ls.getOrNull(ls.indexOf("Total online time") + 1)?.let { online(it) } else null
         var next = when {
             old != null && cents >= old.cents && now - old.seenMs < STALE_MS && !(awayFromDash && cents == 0) -> old.copy(cents = cents, seenMs = now)
             now - since < SURE_MS -> return
             cents == 0 -> Shift(since, 0, now)
-            online != null -> Shift(now - online, cents, now)
+            began != null -> Shift(began!!, cents, now)
             else -> return // Joined partway through: the start is unknown until the next summary.
         }
         // Dasher's own online time wins when it differs, for example after a pause.
-        if (online != null && Math.abs(now - online - next.startMs) > 90_000) next = next.copy(startMs = now - online)
+        began?.let { if (Math.abs(it - next.startMs) > 90_000) next = next.copy(startMs = it) }
+        began = null
         awayFromDash = false
         shift = next
         if (old == null || old.cents != next.cents || old.startMs != next.startMs || now - lastSaved > 60_000) { lastSaved = now; saved(next) }

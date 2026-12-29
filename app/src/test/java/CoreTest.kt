@@ -228,7 +228,7 @@ fun main() {
         val drive = atStore.take(5) + i("stepDistance", "200 ft") + i("bottom_sheet_eta_v2", "5:00 pm")
         val min = 60_000L
         g.frame(0, wait("$0.00")); g.frame(2_000, wait("$0.00"))
-        check("nothing earned yet", g.frame(10 * min, wait("$0.00")) == null)
+        check("nothing earned yet", g.frame(10 * min, wait("$0.00")) == "Shift  \u2014/hr")
         g.frame(10 * min + 100, wait("$6.00")); check("shift", g.frame(10 * min + 500, wait("$6.00"))?.startsWith("Shift  $3") == true)
         val o = g.frame(10 * min + 1000, now(40)); check("offer rate: $o", o != null && o.startsWith("Offer  $") && o.contains("/mi  \u2022  est. $") && o.endsWith("/hr"))
         check("kept on prompt", g.frame(10 * min + 2000, ask(38)) == o)
@@ -243,6 +243,13 @@ fun main() {
         check("shift rate", g.frame(30 * min + 3000, wait("$12.00")).let { it == "Shift  $24.00/hr" || it == "Shift  $23.96/hr" })
         g.frame(31 * min, wait("$1.00")); check("rolling digits ignored", g.shift!!.cents == 1200)
         check("dasher gone", g.frame(32 * min, emptyList()) == null)
+    }
+    Glance().let { g -> // Started partway through; the summary closes before its total settles.
+        fun wait(total: String) = total.map { n("$it") } + n("This dash") + n("Finding offers") + n("Zone offer wait")
+        val m = 60_000L
+        check("start unknown", g.frame(100 * m, wait("$20.00")) == "Shift  \u2014/hr")
+        g.frame(120 * m, listOf(n("This dash so far")) + "$25.00".map { n("$it") } + n("Total online time") + n("2 hr 0 min"))
+        g.frame(120 * m + 500, wait("$30.00")); check("quick summary", g.frame(120 * m + 3000, wait("$30.00")).let { it == "Shift  $14.99/hr" || it == "Shift  $15.00/hr" })
     }
     Glance().let { g -> // Pickup screen that says you are inside, though the tap was never reported.
         g.frame(0, inStore); check("missed tap", g.frame(1000, atStore + i("stepDistance", "0 ft")) == null)
