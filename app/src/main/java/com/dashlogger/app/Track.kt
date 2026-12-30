@@ -4,6 +4,8 @@ package com.dashlogger.app
 data class Point(
     val ms: Long, val provider: String, val lat: Double, val lon: Double,
     val accuracy: Double?, val speed: Double?, val bearing: Double?, val altitude: Double?,
+    /** Plugged in, which almost always means in the car. */
+    val charging: Boolean? = null,
 )
 
 /** Reads lines of a GPSLogger CSV file. Columns are found by name, so their order can change. */
@@ -16,7 +18,8 @@ class GpsCsv private constructor(private val cut: Char, private val at: Map<Stri
         val lat = n("lat") ?: return null
         val lon = n("lon") ?: return null
         if (ms <= 0 || lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
-        return Point(ms, s("provider") ?: "unknown", lat, lon, n("accuracy"), n("speed"), n("bearing"), n("elevation"))
+        return Point(ms, s("provider") ?: "unknown", lat, lon, n("accuracy"), n("speed"), n("bearing"), n("elevation"),
+            when (s("battery_charging")) { "true" -> true; "false" -> false; else -> null })
     }
 
     companion object {
@@ -73,7 +76,7 @@ object Tail {
 
 /** Distance driven, from points of mixed quality. */
 object Track {
-    /** [covered] is the share of the time we know about. Being parked with weak GPS counts as known. */
+    /** [covered] is the share of the time with any point at all. A vague point still shows the phone was recording. */
     data class Route(val meters: Double, val covered: Double) { val miles get() = meters / 1609.344 }
 
     fun route(points: List<Point>, from: Long, to: Long): Route? {
@@ -89,12 +92,10 @@ object Track {
         }
         if (best.size < 2) return null
         var sum = 0.0; var missing = 0L
-        var ref: Point? = null; var last = from; var before: Point? = null
+        var last = from
+        for (t in points.map { it.ms }.filter { it in from..to }.sorted() + to) { if (t - last > GAP_MS) missing += t - last; last = t }
+        var ref: Point? = null
         for (p in best.values) {
-            val b = before
-            if (p.ms - last > GAP_MS && (b == null || distance(b, p) > MOVED)) missing += p.ms - last
-            last = p.ms
-            before = p
             val r = ref
             if (r == null) { ref = p; continue }
             val d = distance(r, p)
@@ -102,7 +103,6 @@ object Track {
             // Smaller moves are GPS drift while stopped. Faster ones are not a car.
             if (d >= Math.max(MIN_STEP, Math.min(p.accuracy!!, 15.0)) && d / secs < MAX_SPEED) { sum += d; ref = p }
         }
-        if (to - last > GAP_MS) missing += to - last
         return Route(sum, 1 - missing.toDouble() / (to - from))
     }
 
@@ -113,10 +113,9 @@ object Track {
     }
     private fun sq(v: Double) = v * v
     private const val MAX_ACCURACY = 25.0
-    private const val MIN_STEP = 8.0
-    private const val MAX_SPEED = 50.0
-    private const val GAP_MS = 10_000L
-    private const val MOVED = 150.0
+    const val MIN_STEP = 8.0
+    const val MAX_SPEED = 50.0
+    private const val GAP_MS = 30_000L
 }
 
 /** Decides when to warn that GPSLogger is not recording during a dash. */

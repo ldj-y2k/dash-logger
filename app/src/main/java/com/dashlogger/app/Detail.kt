@@ -13,13 +13,14 @@ data class Section(val title: String, val fields: List<Field>)
 /** Everything saved about one offer and its deliveries. */
 class Job(
     val offer: Row?, val stops: List<Row>, val people: Map<String, String>, val notes: Map<String, Row>, val items: List<Row>,
-    val messages: List<Row>, val tips: List<Row>, val earning: Row?, val earlier: Row?, val nextOfferMs: Long?, val route: Track.Route?,
+    val messages: List<Row>, val tips: List<Row>, val earning: Row?, val earlier: Row?, val nextOfferMs: Long?, val trip: Trip?,
     val visits: Map<String, Int>, val screens: Int, val taps: Int,
 )
 
 /** Lays every job out the same way: same sections, same labels, same order. */
 object Detail {
     const val NA = "Doesn't apply"
+    const val ROUTE = "Route"
 
     fun build(j: Job): List<Section> {
         val o = j.offer ?: emptyMap()
@@ -97,11 +98,19 @@ object Detail {
             Field("Actual pay per hour", na(if (paid != null && spent != null && spent > 60_000) money((paid * 3_600_000.0 / spent).toInt()) else null), true),
         ))
 
-        val driven = j.route?.miles; val part = j.route != null && j.route.covered < 0.9
-        out += Section("Route", listOf(
-            Field("Miles driven", driven?.let { String.format(Locale.US, "%.1f mi", it) + if (part) ", with part of the route missing" else "" } ?: if (refused) NA else null, true),
+        val split = j.trip?.split; val driven = split?.miles(Doing.DRIVING); val part = j.trip?.route?.let { it.covered < 0.9 } == true
+        fun mi(v: Double) = String.format(Locale.US, "%.1f mi", v)
+        fun spent(d: Doing) = split?.let { length(it.ms(d)) } ?: if (refused) NA else null
+        out += Section(ROUTE, listOf(
+            Field("Miles driven", driven?.let { mi(it) + if (part) ", with part of the route not recorded" else "" } ?: if (refused) NA else null, true),
             Field("Compared with the estimate", if (driven == null || miles == null || part) (if (refused) NA else null) else String.format(Locale.US, "%+.1f mi", driven - miles), true),
             Field("Pay per mile driven", na(if (paid != null && driven != null && driven > 0.1 && !part) money((paid / driven).toInt()) else null), true),
+            Field("Time driving", spent(Doing.DRIVING), true),
+            Field("Time on foot", spent(Doing.ON_FOOT), true),
+            Field("Time waiting, in the car or a store", spent(Doing.WAITING), true),
+            Field("Unsure", split?.let { length(it.ms(Doing.UNSURE)) + it.miles(Doing.UNSURE).let { m -> if (m >= 0.05) ", " + mi(m) else "" } } ?: if (refused) NA else null, true),
+            Field("Timeline", split?.moves?.joinToString("\n") { m -> "${time(m.from)}  ${m.doing.word}, ${length(m.to - m.from)}" +
+                (if (m.doing == Doing.DRIVING && m.meters >= 80) ", " + mi(m.meters / 1609.344) else "") } ?: if (refused) NA else null, true),
         ))
 
         // Before accepting, the offer itself names the stores.

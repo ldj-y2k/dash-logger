@@ -53,9 +53,14 @@ object Schema {
             "bearing REAL, altitude REAL, read_ms INTEGER NOT NULL, PRIMARY KEY (fix_ms, provider)) WITHOUT ROWID",
         "CREATE TABLE gps_files (name TEXT PRIMARY KEY, place INTEGER NOT NULL, header TEXT NOT NULL)",
     )
-    const val POINTS = "SELECT fix_ms, provider, lat, lon, accuracy, speed, bearing, altitude, read_ms FROM points ORDER BY fix_ms"
+    /** Added in 0.8. Files are read again to fill in charging. */
+    val V11 = listOf(
+        "ALTER TABLE points ADD COLUMN charging INTEGER", "DELETE FROM gps_files",
+        "CREATE TABLE checks (offer_started_ms INTEGER PRIMARY KEY, verdict TEXT NOT NULL, marked_ms INTEGER NOT NULL)",
+    )
+    const val POINTS = "SELECT fix_ms, provider, lat, lon, accuracy, speed, bearing, altitude, charging, read_ms FROM points ORDER BY fix_ms"
     /** Offers you accepted, from accepting until the last drop-off or being unassigned. */
-    const val DRIVES = "SELECT o.started_ms, o.ended_ms, MAX(COALESCE(s.done_ms, s.unassigned_ms)), o.miles, o.minutes, o.pay_cents, o.final_cents FROM offers o " +
+    const val DRIVES = "SELECT o.started_ms, o.ended_ms, MAX(COALESCE(s.done_ms, s.unassigned_ms)) AS finished, o.miles, o.minutes, o.pay_cents, o.final_cents FROM offers o " +
         "JOIN stops s ON s.offer_started_ms = o.started_ms WHERE o.ended_ms IS NOT NULL AND (s.kind = 'dropoff' AND s.done_ms IS NOT NULL OR s.unassigned_ms IS NOT NULL) " +
         "GROUP BY o.started_ms ORDER BY o.started_ms"
     /** Offers you were unassigned from completely. */

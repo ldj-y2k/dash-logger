@@ -52,6 +52,7 @@ class DetailActivity : Activity() {
             if (fields.isEmpty()) continue
             body.addView(text(s.title, 20f, bold = true).apply { setPadding(0, dp(20), 0, dp(4)) })
             fields.forEach { addField(it) }
+            if (s.title == Detail.ROUTE && fields.any { it.label == "Timeline" && it.value != null && it.value != Detail.NA }) addCheck(sections, offer, stop)
         }
         if (types) return
         body.addView(text("Not used yet", 20f, bold = true).apply { setPadding(0, dp(20), 0, dp(4)) })
@@ -72,6 +73,22 @@ class DetailActivity : Activity() {
                 }
             })
         }
+    }
+
+    /** Your answer is what the labels get measured against. */
+    private fun addCheck(sections: List<Section>, offer: Long, stop: Long) {
+        val id = sections.flatMap { it.fields }.firstOrNull { it.label == "Offer record number" }?.value?.toLongOrNull() ?: return
+        body.addView(text("Does that timeline match what you did?", 14f).apply { setPadding(0, dp(12), 0, 0) })
+        val row = LinearLayout(this); body.addView(row)
+        fun fill(now: String?) {
+            row.removeAllViews()
+            for ((value, label) in listOf("right" to "Right", "wrong" to "Something\u2019s off")) row.addView(Button(this).apply {
+                text = if (now == value) "\u2713 $label" else label; setAllCaps(false)
+                setOnClickListener { val next = if (now == value) null else value; store.setCheck(id, next); fill(next) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        fill(null)
+        store.io.execute { val v = store.check(id); runOnUiThread { if (!isDestroyed) fill(v) } }
     }
 
     private fun addField(f: Field) {

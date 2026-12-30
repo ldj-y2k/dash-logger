@@ -243,7 +243,24 @@ fun main() {
     check("network and bad points ignored", Track.route(drive2 + at(50, 11.0, "network") + at(51, 12.0, "fused", 400.0) + at(52, 13.0), 0, 100_000)!!.meters.let { Math.abs(it - 1112) < 25 })
     check("parked", Track.route((0..100).map { at(it, 10 + (it % 2) * 0.00003) }, 0, 100_000)!!.meters == 0.0)
     check("gap noticed", Track.route(drive2.filter { it.ms < 50_000 }, 0, 100_000)!!.covered in 0.45..0.55)
-    check("parked indoors", Track.route(drive2.filter { it.ms < 40_000 } + (80..100).map { at(it, 10.0045) }, 0, 100_000)!!.covered == 1.0)
+    check("parked indoors", Track.route(drive2.filter { it.ms < 40_000 } + (40..100).map { at(it, 10.0042, "fused", 60.0) }, 0, 100_000)!!.covered == 1.0)
+    // Drive 200 s, park, walk in, wait, walk back, drive 100 s. 12 m/s is 27 mph.
+    fun trip(charge: (Int) -> Boolean?): List<Point> { var lat = 10.0; return (0..600).map { t ->
+        val v = when (t) { in 1..200 -> if (t in 90..130) 0.0 else 12.0; in 211..230, in 471..490 -> 1.3; in 501..600 -> 12.0; else -> 0.0 }
+        lat += v / 111_195; Point(t * 1000L, "gps", lat, 20.0, 3.0, v, null, null, charge(t)) } }
+    val visit = listOf(Visit(205_000, 470_000))
+    fun Split.at(s: Int) = moves.first { s * 1000L < it.to }.doing
+    val sp = Moves.split(trip { null }, visit, 0, 600_000)!!
+    check("light is driving: ${sp.moves}", sp.at(110) == Doing.DRIVING && sp.at(150) == Doing.DRIVING)
+    check("walk and wait", sp.at(220) == Doing.ON_FOOT && sp.at(350) == Doing.WAITING && sp.at(480) == Doing.ON_FOOT && sp.at(550) == Doing.DRIVING)
+    check("only driving counts", Math.abs(sp.miles(Doing.DRIVING) * 1609.344 - 12 * 259) < 60 && sp.miles(Doing.ON_FOOT) > 0.01 && sp.miles(Doing.WAITING) == 0.0)
+    check("whole time covered", sp.moves.sumOf { it.to - it.from } == 600_000L && sp.moves.zipWithNext().all { (a, b) -> a.to == b.from })
+    check("walk with no visit is unsure", Moves.split(trip { null }, emptyList(), 0, 600_000)!!.at(220) == Doing.UNSURE)
+    check("creeping while plugged in is the car", Moves.split(trip { true }, visit, 0, 600_000)!!.at(220) == Doing.DRIVING)
+    check("silence is unsure", Moves.split(trip { null }.filter { it.ms !in 250_000..450_000 }, visit, 0, 600_000)!!.at(350) == Doing.UNSURE)
+    val wander = trip { null }.map { p -> val t = (p.ms / 1000).toInt(); if (t in 340..355) p.copy(lat = p.lat + (t - 339) * 12 / 111_195.0, speed = 12.0) else p }
+    check("GPS wander in a store is not a drive", Moves.split(wander, visit, 0, 600_000)!!.let { it.at(348) == Doing.WAITING && Math.abs(it.miles(Doing.DRIVING) - sp.miles(Doing.DRIVING)) < 0.02 })
+    check("charging column", GpsCsv.from("lat,lon,provider,timestamp_ms,battery_charging")!!.point("1,2,gps,5,true")?.charging == true)
     GpsAlarm().let { a -> val m = 60_000L; fun s(now: Long, last: Long, dash: Boolean = true, hide: Boolean = false, seen: Long = now) = a.check(now, dash, seen, last, hide)
         check("quiet at first", s(100 * m, 0) == GpsAlarm.State(false, false))
         check("then warns once", s(100 * m + 46_000, 0) == GpsAlarm.State(true, true) && s(100 * m + 56_000, 0) == GpsAlarm.State(true, false))
@@ -348,7 +365,7 @@ fun main() {
     check("codes", LegReader.findCode("gate code 1234#") == "1234#" && LegReader.findCode("Call 555 when here") == null && LegReader.findCode("code: *0912") == "*0912")
     check("csv", Format.csv(listOf("a,b", "q\"x", null, 5)) == "\"a,b\",\"q\"\"x\",,5")
     java.io.File(System.getProperty("out")).writeText(Format.json(listOf(Node("a", "x\"\\\n\t😀é", "d", "Button", 2, true, false))))
-    java.io.File(System.getProperty("out") + ".sql").writeText((Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9 + Schema.V10).joinToString(";\n", postfix = ";\n") +
+    java.io.File(System.getProperty("out") + ".sql").writeText((Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9 + Schema.V10 + Schema.V11).joinToString(";\n", postfix = ";\n") +
         listOf(Schema.OFFERS, Schema.EARNINGS, Schema.TIPS, Schema.STOPS, Schema.ITEMS, Schema.MESSAGES, Schema.CUSTOMERS, Schema.DROPS.replace("?", "5"), Schema.NOTICES, Schema.HEALTH, Schema.CLICKS, Schema.RECENT.replace("?", "5"), Schema.SCREEN.replace("?", "1")).joinToString(";\n", postfix = ";\n"))
     println("$checks checks passed")
 }
