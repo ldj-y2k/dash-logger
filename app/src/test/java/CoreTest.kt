@@ -260,6 +260,17 @@ fun main() {
     check("silence is unsure", Moves.split(trip { null }.filter { it.ms !in 250_000..450_000 }, visit, 0, 600_000)!!.at(350) == Doing.UNSURE)
     val wander = trip { null }.map { p -> val t = (p.ms / 1000).toInt(); if (t in 340..355) p.copy(lat = p.lat + (t - 339) * 12 / 111_195.0, speed = 12.0) else p }
     check("GPS wander in a store is not a drive", Moves.split(wander, visit, 0, 600_000)!!.let { it.at(348) == Doing.WAITING && Math.abs(it.miles(Doing.DRIVING) - sp.miles(Doing.DRIVING)) < 0.02 })
+    // From Dec 29: a parked phone reads exactly 0, a carried one wobbles by less than walking speed.
+    fun stop(len: IntRange, wobble: IntRange): List<Point> { var lat = 10.0; return (0..400).map { t ->
+        val v = if (t in len) (if (t in wobble) 0.3 else 0.0) else 12.0
+        lat += (if (v > 1) v else 0.0) / 111_195; Point(t * 1000L, "fused", lat, 20.0, 3.0, v, null, null, null) } }
+    val door = stop(150..210, 160..200)
+    check("short walk to a door", Moves.split(door, listOf(Visit(150_000, 205_000, true)), 0, 400_000)!!.let { it.at(180) == Doing.ON_FOOT && it.ms(Doing.ON_FOOT) in 35_000..60_000 })
+    val shop = Moves.split(stop(100..300, 110..290), listOf(Visit(105_000, 280_000)), 0, 400_000)!!
+    check("store: way in and out, waiting between: ${shop.moves}", shop.at(112) == Doing.ON_FOOT && shop.at(200) == Doing.WAITING && shop.at(288) == Doing.ON_FOOT && shop.ms(Doing.ON_FOOT) < 30_000)
+    check("wobble with no visit is not walking", Moves.split(door, emptyList(), 0, 400_000)!!.ms(Doing.ON_FOOT) == 0L)
+    check("long light, unplugged", Moves.split(stop(150..266, 0..0), emptyList(), 0, 400_000)!!.at(200) == Doing.DRIVING)
+    check("a long wait is not a light", Moves.split(stop(50..350, 0..0), emptyList(), 0, 400_000)!!.at(200) == Doing.WAITING)
     check("charging column", GpsCsv.from("lat,lon,provider,timestamp_ms,battery_charging")!!.point("1,2,gps,5,true")?.charging == true)
     GpsAlarm().let { a -> val m = 60_000L; fun s(now: Long, last: Long, dash: Boolean = true, hide: Boolean = false, seen: Long = now) = a.check(now, dash, seen, last, hide)
         check("quiet at first", s(100 * m, 0) == GpsAlarm.State(false, false))

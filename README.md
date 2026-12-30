@@ -1,6 +1,6 @@
-# Dash Logger 0.8
+# Dash Logger 0.9
 
-## [Download dash-logger-0.8.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.8.apk)
+## [Download dash-logger-0.9.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.9.apk)
 
 Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. It never taps or changes anything in Dasher, and has no internet or location permission.
 
@@ -32,7 +32,7 @@ Dash Logger can follow the CSV file that [GPSLogger](https://gpslogger.app) writ
 
 - Tap **Connect GPSLogger's folder**. Android blocks folders under `Android/data`, the top of the storage, and `Download` itself, so GPSLogger must save somewhere else, such as `Documents/GPSLogger`. CSV must be turned on in GPSLogger.
 - **Warning**: during a dash, if nothing new is written for 45 seconds, it vibrates, plays your notification sound and shows a red label, then repeats every 3 minutes. It waits while you are in a store or a chat. Tap the label to open GPSLogger, or hold it to silence that dash.
-- **Miles driven** count only driving. Each order is split into driving, on foot, waiting and unsure, from speed, the store and customer visits Dasher shows, and whether the phone was charging. Slow movement away from any visit is left as unsure. Each order's page has the timeline, and asks whether it is right.
+- **Miles driven** count only driving. Each order is split into driving, on foot, waiting and unsure, from speed, the store and customer visits Dasher shows, and whether the phone was charging. A phone in a parked car reads a speed of exactly 0, while a carried one wobbles, which shows short walks. All of your time out of the car at a drop-off counts as on foot, but at a store only the way in and out. A stop between drives with the phone perfectly still counts as traffic for up to 4 minutes. Slow movement away from any visit is left as unsure. Each order's page has the timeline, and asks whether it is right.
 
 ## Screen types
 

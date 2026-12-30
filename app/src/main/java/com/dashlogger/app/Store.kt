@@ -397,8 +397,8 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                 if (c.isNull(5)) null else c.getDouble(5), null, null, if (c.isNull(6)) null else c.getInt(6) == 1))
             out
         }
-        val visits = rows("SELECT arrived_ms, COALESCE(done_ms, unassigned_ms) AS left_ms FROM stops WHERE arrived_ms IS NOT NULL AND left_ms >= ? AND arrived_ms <= ?", "$from", "$to")
-            .map { Visit(it["arrived_ms"]!!.toLong(), it["left_ms"]!!.toLong()) }
+        val visits = rows("SELECT kind, arrived_ms, COALESCE(done_ms, unassigned_ms) AS left_ms FROM stops WHERE arrived_ms IS NOT NULL AND left_ms >= ? AND arrived_ms <= ?", "$from", "$to")
+            .map { Visit(it["arrived_ms"]!!.toLong(), it["left_ms"]!!.toLong(), it["kind"] == "dropoff") }
         return Trip(Track.route(points, from, to), Moves.split(points, visits, from, to))
     }
 

@@ -3,8 +3,8 @@ package com.dashlogger.app
 /** What you were doing during a stretch of time. */
 enum class Doing(val word: String) { DRIVING("Driving"), ON_FOOT("On foot"), WAITING("Waiting"), UNSURE("Unsure") }
 
-/** Time spent at a store or a customer, as seen on Dasher's screens. */
-data class Visit(val from: Long, val to: Long)
+/** Time spent at a store or a customer, as seen on Dasher's screens. [door] is true for a drop-off. */
+data class Visit(val from: Long, val to: Long, val door: Boolean = false)
 
 data class Move(val from: Long, val to: Long, val doing: Doing, val meters: Double)
 
@@ -19,10 +19,12 @@ class Trip(val route: Track.Route?, val split: Split?)
 /**
  * Sorts a stretch of time into driving, on foot, waiting and unsure.
  * Slow movement only counts as walking near a store or customer visit, and never while the phone is charging in the car.
+ * A phone left in the parked car reads exactly 0 and its position freezes. In a hand or pocket it always wobbles a little.
+ * That shows walks too short or slow to see from speed alone.
  * Labels are worked out fresh each time from the saved points, so better rules also correct the past.
  */
 object Moves {
-    private class Sec(val s: Long, val point: Point?, val charging: Boolean?) { var speed = 0.0; var known = true; var doing: Doing? = null }
+    private class Sec(val s: Long, val point: Point?, val charging: Boolean?) { var speed = 0.0; var known = true; var still: Boolean? = null; var carried = false; var doing: Doing? = null }
 
     fun split(points: List<Point>, visits: List<Visit>, from: Long, to: Long): Split? {
         if (to - from < 5_000) return null
@@ -42,6 +44,7 @@ object Moves {
         if (best.count { it != null } < 5) return null
         val secs = fill(a, n, best, heard, plug)
         drives(secs, visits)
+        carried(secs, visits)
         stops(secs, visits)
         tidy(secs)
         return Split(join(secs, from, to))
@@ -61,14 +64,22 @@ object Moves {
                 val before = (Math.max(0, i - 6)..i - 1).firstOrNull { best[it] != null }?.let { best[it]!! }
                 val moved = before?.let { Track.distance(it, p) / Math.max(1.0, (p.ms - it.ms) / 1000.0) }
                 raw[i] = when { p.speed == null -> moved ?: 0.0; moved == null -> p.speed; else -> Math.min(p.speed, moved + 1.5) }
+                sec.still = (p.speed ?: moved)?.let { it < STILL }
                 last = i
             } else raw[i] = if (last >= 0 && i - last <= 5) raw[last] else 0.0
             out.add(sec)
         }
         // The middle of 5 seconds, so one odd reading changes nothing.
         for (i in 0 until n) out[i].speed = (Math.max(0, i - 2)..Math.min(n - 1, i + 2)).map { raw[it] }.sorted().let { it[it.size / 2] }
+        for (i in 0 until n) {
+            val near = (Math.max(0, i - 4)..Math.min(n - 1, i + 4)).mapNotNull { out[it].still }
+            // With no precise point nearby, as happens indoors, nothing has changed.
+            out[i].carried = on(out[i]) && if (near.isEmpty()) i > 0 && out[i - 1].carried else near.count { !it } >= near.size * 0.6
+        }
         return out
     }
+
+    private fun on(s: Sec) = s.charging != true && s.known
 
     private fun during(visits: List<Visit>, s: Long, before: Long = 0, after: Long = 0) =
         visits.any { s * 1000 >= it.from - before && s * 1000 <= it.to + after }
@@ -99,13 +110,37 @@ object Moves {
             var e = i; while (e < secs.size - 1 && secs[e + 1].doing == null) e++
             val inside = i > 0 && e < secs.size - 1
             val out = (i..e).any { during(visits, secs[it].s) } || (i > 0 && secs[i - 1].charging == true && (i..e).any { secs[it].charging == false })
-            val limit = if ((i..e).all { secs[it].charging == true }) TRAFFIC_PLUGGED else TRAFFIC
+            val seen = (i..e).mapNotNull { secs[it].still }
+            val parked = seen.size >= 5 && seen.count { it } >= seen.size * 0.8
+            val limit = if (parked || (i..e).all { secs[it].charging == true }) TRAFFIC_STILL else TRAFFIC
             if (inside && !out && e - i < limit) for (k in i..e) secs[k].doing = Doing.DRIVING
             i = e + 1
         }
     }
 
     private fun lastFast(secs: List<Sec>, e: Int): Int { var k = e; while (k > 0 && secs[k].speed < FAST) k--; return k }
+
+    /** Out of the car: all of it at a customer's door, but at a store only the way in and the way out. The middle is mostly waiting. */
+    private fun carried(secs: List<Sec>, visits: List<Visit>) {
+        val runs = ArrayList<IntRange>(); var i = 0
+        while (i < secs.size) {
+            if (secs[i].doing != null || !secs[i].carried) { i++; continue }
+            var e = i; while (e < secs.size - 1 && secs[e + 1].doing == null && secs[e + 1].carried) e++
+            if (e - i + 1 >= BLINK) runs.add(i..e)
+            i = e + 1
+        }
+        fun foot(r: IntRange) { for (k in r) secs[k].doing = Doing.ON_FOOT }
+        val inStore = HashSet<IntRange>()
+        for (v in visits.filter { !it.door }) {
+            val near = runs.filter { secs[it.last].s * 1000 >= v.from - 30_000 && secs[it.first].s * 1000 <= v.to + 10_000 }
+            if (near.isEmpty()) continue
+            inStore.addAll(near)
+            near.first().let { foot(it.first..Math.min(it.last, it.first + WALK - 1)) }
+            near.last().let { foot(Math.max(it.first, it.last - WALK + 1)..it.last) }
+        }
+        for (r in runs) if (r !in inStore && r.last - r.first < DOOR &&
+            visits.any { it.door && secs[r.last].s * 1000 >= it.from - 30_000 && secs[r.first].s * 1000 <= it.to + 30_000 }) foot(r)
+    }
 
     /** Sorts out what happened while the car was stopped. */
     private fun stops(secs: List<Sec>, visits: List<Visit>) {
@@ -157,8 +192,11 @@ object Moves {
     private const val FAST = 4.5
     private const val ROLLING = 0.7
     private const val STEP = 0.6
+    private const val STILL = 0.03
+    private const val DOOR = 300
+    private const val WALK = 10
     private const val TRAFFIC = 100
-    private const val TRAFFIC_PLUGGED = 240
+    private const val TRAFFIC_STILL = 240
     private const val SILENT = 20
     private const val WANDER = 45
     private const val BLINK = 8
