@@ -2,7 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- No permissions on purpose: no internet, no location, no files. -->
     <!-- Only to look up which Dasher version is installed. -->
-    <queries><package android:name="com.doordash.driverapp" /></queries>
+    <queries>
+        <package android:name="com.doordash.driverapp" />
+        <package android:name="com.mendhak.gpslogger" />
+    </queries>
+    <!-- For the warning that GPSLogger is not recording. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <application
         android:allowBackup="false"
         android:icon="@drawable/icon"

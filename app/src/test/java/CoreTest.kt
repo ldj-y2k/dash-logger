@@ -221,6 +221,38 @@ fun main() {
     check("screen names", listOf(now(40), ask(38), finding, atStore, card, done, help, dropped).map { Catalog.name(it) } ==
         listOf("Offer", "Offer: decline prompt", "Waiting for offers", "Pickup: overview", "Drop-off: overview", "Delivery summary", "Unassign: reason", "Unassign: confirmed"))
     check("new screen", Catalog.name(listOf(n("Something else 12"))) == "New: Something else #")
+    // GPSLogger's file. Every position is made up.
+    val head = "time,lat,lon,elevation,accuracy,bearing,speed,satellites,provider,annotation,timestamp_ms"
+    val csv = GpsCsv.from(head)!!
+    check("csv line", csv.point("x,10.5,-20.25,60.0,1.5,,0.0,9,gps,\"a, \"\"b\"\"\",5000") == Point(5000, "gps", 10.5, -20.25, 1.5, 0.0, null, 60.0))
+    check("comma decimals", GpsCsv.from("lat;lon;provider;timestamp_ms")!!.point("10,5;-20,25;gps;5000")?.lat == 10.5)
+    check("not ours", GpsCsv.from("a,b,c") == null && csv.point("half a li") == null)
+    val f = java.io.File.createTempFile("gps", ".csv"); var place = 0L; var kept: String? = null; val got = ArrayList<Point>()
+    fun tail(chunk: Int = 64) = java.io.FileInputStream(f).channel.use { c -> Tail.follow(c, place, kept, chunk) { p, n, h -> got.addAll(p); place = n; kept = h } }
+    fun line(ms: Long) = "x,10.0,20.0,,2.0,,,9,gps,,$ms\n"
+    f.writeText(head); tail(1024); check("header half written", place == 0L && got.isEmpty())
+    f.appendText("\n" + line(1000) + line(2000).dropLast(3)); tail(1024); check("half a line waits", got.map { it.ms } == listOf(1000L))
+    f.appendText(line(2000).takeLast(3) + (3..200).joinToString("") { line(it * 1000L) }); tail(200); check("caught up", got.map { it.ms } == (1..200).map { it * 1000L })
+    tail(); check("nothing new", got.size == 200)
+    f.writeText(head + "\n" + line(900_000)); tail(1024); check("started over", got.last().ms == 900_000L && got.size == 201); f.delete()
+    // 0.001 degrees of latitude is 111.2 m.
+    fun at(s: Int, lat: Double, p: String = "gps", acc: Double = 2.0) = Point(s * 1000L, p, lat, 20.0, acc, null, null, null)
+    val drive2 = (0..100).map { at(it, 10 + it * 0.0001) }
+    val straight = Track.route(drive2, 0, 100_000)!!
+    check("distance: $straight", Math.abs(straight.meters - 1112) < 12 && straight.covered == 1.0)
+    check("network and bad points ignored", Track.route(drive2 + at(50, 11.0, "network") + at(51, 12.0, "fused", 400.0) + at(52, 13.0), 0, 100_000)!!.meters.let { Math.abs(it - 1112) < 25 })
+    check("parked", Track.route((0..100).map { at(it, 10 + (it % 2) * 0.00003) }, 0, 100_000)!!.meters == 0.0)
+    check("gap noticed", Track.route(drive2.filter { it.ms < 50_000 }, 0, 100_000)!!.covered in 0.45..0.55)
+    check("parked indoors", Track.route(drive2.filter { it.ms < 40_000 } + (80..100).map { at(it, 10.0045) }, 0, 100_000)!!.covered == 1.0)
+    GpsAlarm().let { a -> val m = 60_000L; fun s(now: Long, last: Long, dash: Boolean = true, hide: Boolean = false, seen: Long = now) = a.check(now, dash, seen, last, hide)
+        check("quiet at first", s(100 * m, 0) == GpsAlarm.State(false, false))
+        check("then warns once", s(100 * m + 46_000, 0) == GpsAlarm.State(true, true) && s(100 * m + 56_000, 0) == GpsAlarm.State(true, false))
+        check("repeats", s(104 * m, 0) == GpsAlarm.State(true, true))
+        check("fixed", !s(104 * m + 1000, 104 * m).warn && s(106 * m, 104 * m) == GpsAlarm.State(true, true))
+        check("not in a store", !s(110 * m, 104 * m, hide = true).warn && s(110 * m + 1000, 104 * m).buzz)
+        a.silence(); check("silenced", !s(120 * m, 104 * m).warn); s(121 * m, 0, dash = false); s(122 * m, 0); check("next dash warns", s(123 * m, 0).buzz)
+        check("dasher forgotten", !s(200 * m, 0, seen = 123 * m).warn)
+    }
     // The pay overlay.
     check("dragging stays on screen", Spot(0.9f, -1f).inside(400, 100, 1000, 2000) == Spot(0.3f, 0f) && Spot(-0.1f, 0.99f).inside(400, 100, 1000, 2000) == Spot(-0.1f, 0.95f))
     Glance().let { g ->
@@ -233,13 +265,15 @@ fun main() {
         val o = g.frame(10 * min + 1000, now(40)); check("offer rate: $o", o != null && o.startsWith("Offer  $") && o.contains("/mi  \u2022  est. $") && o.endsWith("/hr"))
         check("kept on prompt", g.frame(10 * min + 2000, ask(38)) == o)
         check("driving to store", g.frame(12 * min, drive)?.startsWith("Shift") == true)
+        check("shown before the store", listOf(atStore, listOf(n("merchant/line")), card + n("Copy address"), listOf(i("arriving_at_title", "Arriving at"))).all { g.frame(12 * min, it)?.startsWith("Shift") == true })
         g.click("Arrived at store")
         check("hidden in store", listOf(drive, atStore, inStore, blank, listOf(n("Something else"))).all { g.frame(15 * min, it) == null })
         check("looking ahead in store", g.frame(15 * min + 1, card + n("Copy address")) == null && g.frame(15 * min + 2, drive) == null)
         check("offer in store", g.frame(16 * min, now(40)) == o && g.frame(16 * min + 1000, inStore) == null)
-        check("delivery screen", g.frame(20 * min, card) != null && g.frame(25 * min, steps) == null)
+        check("delivery screens", listOf(card, steps, listOf(n("Something else"))).all { g.frame(20 * min, it)?.startsWith("Shift") == true })
+        check("hidden in chat", listOf(listOf(i("message_other_message", "hi")), listOf(n("DoorDash Support")), listOf(Node("box", null, extra = mapOf("input" to "true")))).all { g.frame(25 * min, it) == null } && g.frame(25 * min + 100, blank) == null)
         val end = listOf(n("This dash so far")) + "$12.00".map { n("$it") } + n("Total online time") + n("30 min") + n("Continue dashing")
-        check("summary hidden", g.frame(30 * min, end) == null && g.frame(30 * min + 1500, end) == null)
+        g.frame(30 * min, end); check("summary shown", g.frame(30 * min + 1500, end)?.startsWith("Shift") == true)
         check("shift rate", g.frame(30 * min + 3000, wait("$12.00")).let { it == "Shift  $24.00/hr" || it == "Shift  $23.96/hr" })
         g.frame(31 * min, wait("$1.00")); check("rolling digits ignored", g.shift!!.cents == 1200)
         check("dasher gone", g.frame(32 * min, emptyList()) == null)
@@ -250,6 +284,14 @@ fun main() {
         check("start unknown", g.frame(100 * m, wait("$20.00")) == "Shift  \u2014/hr")
         g.frame(120 * m, listOf(n("This dash so far")) + "$25.00".map { n("$it") } + n("Total online time") + n("2 hr 0 min"))
         g.frame(120 * m + 500, wait("$30.00")); check("quick summary", g.frame(120 * m + 3000, wait("$30.00")).let { it == "Shift  $14.99/hr" || it == "Shift  $15.00/hr" })
+    }
+    Glance().let { g -> // Two stores, then the end of the dash.
+        val drive = atStore.take(5) + i("stepDistance", "200 ft") + i("bottom_sheet_eta_v2", "5:00 pm")
+        g.click("Arrived at store"); check("first store", g.frame(1000, drive) == null && g.frame(2000, inStore) == null)
+        g.click("Start pickup"); g.click("Confirm pickup"); check("still inside", g.frame(3000, inStore) == null)
+        check("driving to second store", g.frame(9000, drive) != null && g.frame(9500, atStore) != null)
+        g.click("Arrived at store"); check("second store", g.frame(10_000, atStore) == null)
+        g.frame(20_000, finding); check("not dashing", g.frame(30_000, listOf(n("dx.home_screen.schedule"))) == null && g.frame(31_000, listOf(n("Your rating factors"))) == null)
     }
     Glance().let { g -> // Pickup screen that says you are inside, though the tap was never reported.
         g.frame(0, inStore); check("missed tap", g.frame(1000, atStore + i("stepDistance", "0 ft")) == null)
@@ -291,7 +333,7 @@ fun main() {
     check("next offer is not a tip", Earnings.parse(run).first().tips == listOf(Tip("Cafe", 900), Tip("Deli", 600)))
     check("partly hidden tips are ignored", Earnings.exact(listOf(Tip("Cafe", 900)), 1500).isEmpty())
     // Every detail page has the same layout, whatever is known.
-    fun job(o: Row?, st: List<Row> = emptyList()) = Job(o, st, emptyMap(), emptyMap(), emptyList(), emptyList(), emptyList(), null, null, null, emptyMap(), 0, 0)
+    fun job(o: Row?, st: List<Row> = emptyList()) = Job(o, st, emptyMap(), emptyMap(), emptyList(), emptyList(), emptyList(), null, null, null, null, emptyMap(), 0, 0)
     fun layout(x: List<Section>) = x.map { it.title.substringBefore(" ") to it.fields.map { f -> f.label } }.distinct()
     val full = Detail.build(job(mapOf("started_ms" to "1000", "ended_ms" to "9000", "pay_cents" to "1000", "miles" to "4.0", "minutes" to "20", "store" to "Cafe + Deli", "store_address" to "1 A St, Sampleton, 04000 ME + 2 B St, Sampleton, 04000 ME", "outcome_guess" to "declined")))
     check("same layout", layout(full) == layout(Detail.build(job(null, listOf(mapOf("id" to "5", "kind" to "dropoff"))))) && layout(full) == layout(Detail.build(job(mapOf("started_ms" to "1")))))
@@ -306,7 +348,7 @@ fun main() {
     check("codes", LegReader.findCode("gate code 1234#") == "1234#" && LegReader.findCode("Call 555 when here") == null && LegReader.findCode("code: *0912") == "*0912")
     check("csv", Format.csv(listOf("a,b", "q\"x", null, 5)) == "\"a,b\",\"q\"\"x\",,5")
     java.io.File(System.getProperty("out")).writeText(Format.json(listOf(Node("a", "x\"\\\n\t😀é", "d", "Button", 2, true, false))))
-    java.io.File(System.getProperty("out") + ".sql").writeText((Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9).joinToString(";\n", postfix = ";\n") +
+    java.io.File(System.getProperty("out") + ".sql").writeText((Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9 + Schema.V10).joinToString(";\n", postfix = ";\n") +
         listOf(Schema.OFFERS, Schema.EARNINGS, Schema.TIPS, Schema.STOPS, Schema.ITEMS, Schema.MESSAGES, Schema.CUSTOMERS, Schema.DROPS.replace("?", "5"), Schema.NOTICES, Schema.HEALTH, Schema.CLICKS, Schema.RECENT.replace("?", "5"), Schema.SCREEN.replace("?", "1")).joinToString(";\n", postfix = ";\n"))
     println("$checks checks passed")
 }

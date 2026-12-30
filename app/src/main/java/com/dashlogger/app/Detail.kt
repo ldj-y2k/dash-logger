@@ -13,7 +13,7 @@ data class Section(val title: String, val fields: List<Field>)
 /** Everything saved about one offer and its deliveries. */
 class Job(
     val offer: Row?, val stops: List<Row>, val people: Map<String, String>, val notes: Map<String, Row>, val items: List<Row>,
-    val messages: List<Row>, val tips: List<Row>, val earning: Row?, val earlier: Row?, val nextOfferMs: Long?,
+    val messages: List<Row>, val tips: List<Row>, val earning: Row?, val earlier: Row?, val nextOfferMs: Long?, val route: Track.Route?,
     val visits: Map<String, Int>, val screens: Int, val taps: Int,
 )
 
@@ -95,6 +95,13 @@ object Detail {
                 if (a == null || b == null) null else if (a == b) "No" else "Yes, was ${money(a)}" })),
             Field("Accept to last drop-off", na(spent?.let { length(it) }), true),
             Field("Actual pay per hour", na(if (paid != null && spent != null && spent > 60_000) money((paid * 3_600_000.0 / spent).toInt()) else null), true),
+        ))
+
+        val driven = j.route?.miles; val part = j.route != null && j.route.covered < 0.9
+        out += Section("Route", listOf(
+            Field("Miles driven", driven?.let { String.format(Locale.US, "%.1f mi", it) + if (part) ", with part of the route missing" else "" } ?: if (refused) NA else null, true),
+            Field("Compared with the estimate", if (driven == null || miles == null || part) (if (refused) NA else null) else String.format(Locale.US, "%+.1f mi", driven - miles), true),
+            Field("Pay per mile driven", na(if (paid != null && driven != null && driven > 0.1 && !part) money((paid / driven).toInt()) else null), true),
         ))
 
         // Before accepting, the offer itself names the stores.

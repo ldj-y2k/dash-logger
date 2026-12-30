@@ -1,6 +1,6 @@
-# Dash Logger 0.6.2
+# Dash Logger 0.7
 
-## [Download dash-logger-0.6.2.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.6.2.apk)
+## [Download dash-logger-0.7.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.7.apk)
 
 Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. It never taps or changes anything in Dasher, and has no internet or location permission.
 
@@ -24,7 +24,15 @@ A small label over Dasher. Drag it anywhere. Keep it off Accept and Decline, bec
 
 - **Offer**: pay per mile and estimated pay per hour, from Dasher's own pay, distance and time.
 - **Shift**: this dash's total divided by time since it began, waiting included. Dasher adds a delivery's pay when it ends, so the rate falls during a delivery. It shows —/hr until there is a rate. If the logger starts partway through a dash, it works out the shift from saved screens, or from the next delivery summary. The main page says why the label is hidden.
-- **Hidden** from "Arrived at store" until the delivery screen appears, and on every screen not known to be safe: help, chat, camera, drop-off steps and anything unrecognized. An offer that arrives while you are at a store still shows its rate.
+- **Hidden** inside a store (from "Arrived at store" until you drive on or the delivery screen appears), in chats and anywhere with a typing box, and when you are not dashing. An offer that arrives while you are in a store still shows its rate.
+
+## GPSLogger
+
+Dash Logger can follow the CSV file that [GPSLogger](https://gpslogger.app) writes. It needs no location permission: you pick the folder once, and it only reads.
+
+- Tap **Connect GPSLogger's folder**. Android blocks folders under `Android/data`, the top of the storage, and `Download` itself, so GPSLogger must save somewhere else, such as `Documents/GPSLogger`. CSV must be turned on in GPSLogger.
+- **Warning**: during a dash, if nothing new is written for 45 seconds, it vibrates, plays your notification sound and shows a red label, then repeats every 3 minutes. It waits while you are in a store or a chat. Tap the label to open GPSLogger, or hold it to silence that dash.
+- **Miles driven** appear on each offer's page. They use GPS points, then fused ones, and ignore network points and drift while stopped.
 
 ## Screen types
 
@@ -56,6 +64,8 @@ A small label over Dasher. Drag it anywhere. Keep it off Accept and Decline, bec
 - `earnings.csv`: pay for each offer on a dash's page in Earnings, newest first. `first_total_cents` is the total when first seen, so a difference from `total_cents` means the pay changed later. `offer_started_ms` is filled only when exactly one logged offer fits.
 - `messages.csv`: chat text. `support` is 1 for DoorDash support.
 - New in `offers.csv`: `outcome_guess` can be `accepted` (confirmed by the pickup screen); `returned_from_ms` and `returned_why` when an offer came back; `idle_since_ms` is when your last drop-off ended, or when you started waiting; `final_cents`, `final_base_cents` and `final_peak_cents` come from the end-of-delivery summary.
+- `drives.csv`: miles driven and time taken for each order you accepted, beside Dasher's estimates. `share_of_route_known` below 1 means part of the route is missing.
+- `locations.csv`: every point read from GPSLogger. `fix_ms` is when the position was measured, `read_ms` when Dash Logger read it.
 - `screens.jsonl`: the last screen before the offer (`before`), the offer, its final frame (`offer_last`), and new screens for 2 minutes after (`after`).
   With **Save every Dasher screen** on, everything else is saved as `other`, with no offer attached.
   - Per element: `id` internal name, `t` text, `desc` description, `c` type, `d` nesting, `click`, `off` (disabled), `hidden`.
@@ -67,7 +77,7 @@ A small label over Dasher. Drag it anywhere. Keep it off Accept and Decline, bec
 
 ## Privacy
 
-This version does not mask anything. Exports can include gate codes, instructions and messages beside full addresses, so keep them private. Saved screens and exports **contain customer names and addresses**. On the ID-checking screen itself, recognized by its view IDs, the words are dropped and the layout is kept. If a screen only *talks* about scanning an ID, the words are kept and dates and long numbers become `[hidden]`. Offers are always saved in full. **Delete saved screens** removes the screens, taps and notifications but keeps your offers, deliveries, addresses, instructions and messages.
+This version does not mask anything. With GPSLogger connected, exports also contain your route, which can show where you live. Exports can include gate codes, instructions and messages beside full addresses, so keep them private. Saved screens and exports **contain customer names and addresses**. On the ID-checking screen itself, recognized by its view IDs, the words are dropped and the layout is kept. If a screen only *talks* about scanning an ID, the words are kept and dates and long numbers become `[hidden]`. Offers are always saved in full. **Delete saved screens** removes the screens, taps and notifications but keeps your offers, deliveries, addresses, instructions and messages.
 
 ## Known limits
 

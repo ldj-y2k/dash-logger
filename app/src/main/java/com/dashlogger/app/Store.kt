@@ -22,11 +22,11 @@ class OfferRow(
 class DropRow(val id: Long, val street: String?, val unit: String?, val seconds: Long?, val difficulty: String?, val visits: Int)
 
 /** The app's own database. Nothing here leaves the phone unless you export it. */
-class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 9), Sink {
+class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 10), Sink {
     /** All writes happen in order on one background thread. */
     val io = Executors.newSingleThreadExecutor()
 
-    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9).forEach { db.execSQL(it) } }
+    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9 + Schema.V10).forEach { db.execSQL(it) } }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) Schema.V2.forEach { db.execSQL(it) }
         if (oldVersion < 3) Schema.V3.forEach { db.execSQL(it) }
@@ -35,6 +35,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         if (oldVersion < 7) Schema.V7.forEach { db.execSQL(it) }
         if (oldVersion < 8) Schema.V8.forEach { db.execSQL(it) }
         if (oldVersion < 9) Schema.V9.forEach { db.execSQL(it) }
+        if (oldVersion < 10) Schema.V10.forEach { db.execSQL(it) }
     }
 
     private val prefs = context.getSharedPreferences("store", Context.MODE_PRIVATE)
@@ -358,8 +359,42 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             rows("SELECT * FROM earnings WHERE offer_started_ms = ?", "$id").firstOrNull(),
             offer?.get("returned_from_ms")?.let { rows("SELECT * FROM offers WHERE started_ms = ?", it).firstOrNull() },
             last?.let { rows("SELECT started_ms FROM offers WHERE idle_since_ms = ? AND idle_from LIKE 'dropoff%' ORDER BY started_ms LIMIT 1", "$it").firstOrNull()?.get("started_ms")?.toLongOrNull() },
+            offer?.get("ended_ms")?.toLongOrNull()?.let { a ->
+                val b = if (stops.any { it["status"] == "open" }) null else stops.mapNotNull { (if (it["kind"] == "dropoff") it["done_ms"] else it["unassigned_ms"])?.toLongOrNull() }.maxOrNull()
+                b?.let { route(a, it) }
+            },
             visits, count("SELECT id FROM screens", id, stops), count("SELECT id FROM clicks", id, stops))
     }
+
+    // Positions from GPSLogger.
+
+    /** Files last written before this are of no use: nothing was logged yet. */
+    fun gpsNeededFrom(): Long = (rows("SELECT MIN(started_ms) AS t FROM offers")[0]["t"]?.toLongOrNull() ?: System.currentTimeMillis()) - 6 * 3_600_000L
+
+    /** How far into a file we have read, and its header line. */
+    fun gpsPlace(name: String): Pair<Long, String?> =
+        rows("SELECT place, header FROM gps_files WHERE name = ?", name).firstOrNull()?.let { it["place"]!!.toLong() to it["header"] } ?: (0L to null)
+
+    /** Saves points and the reading place together, so nothing is lost or read twice. */
+    fun addPoints(points: List<Point>, file: String, place: Long, header: String, readMs: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (p in points) db.execSQL("INSERT OR IGNORE INTO points VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                arrayOf<Any?>(p.ms, p.provider, p.lat, p.lon, p.accuracy, p.speed, p.bearing, p.altitude, readMs))
+            db.execSQL("INSERT OR REPLACE INTO gps_files VALUES (?, ?, ?)", arrayOf<Any?>(file, place, header))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    fun route(from: Long, to: Long): Track.Route? = Track.route(readableDatabase.rawQuery(
+        "SELECT fix_ms, provider, lat, lon, accuracy FROM points WHERE fix_ms BETWEEN ? AND ? AND provider != 'network'", arrayOf("$from", "$to")).use { c ->
+        val out = ArrayList<Point>()
+        while (c.moveToNext()) out.add(Point(c.getLong(0), c.getString(1) ?: "", c.getDouble(2), c.getDouble(3), if (c.isNull(4)) null else c.getDouble(4), null, null, null))
+        out
+    }, from, to)
+
+    fun deletePoints() = write { db -> db.delete("points", null, null) }
 
     private fun window(offerMs: Long, stops: List<Row>): Pair<Long, Long> {
         val from = if (offerMs != 0L) offerMs else stops.minOf { it["id"]!!.toLong() }
@@ -407,8 +442,11 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         db.insert("health", null, ContentValues().apply { put("at_ms", atMs); put("event", event); put("detail", detail) })
     }
 
+    /** A catch-up queues its corrections as it runs, so wait for those too, or the old values would be read. */
+    private fun afterWrites(work: () -> Unit) = io.execute { io.execute { work() } }
+
     /** Deliveries still underway, for a logger that has just restarted. */
-    fun underway(ready: (List<Stop>, Map<Long, String>, Map<Long, Offer>) -> Unit) = io.execute {
+    fun underway(ready: (List<Stop>, Map<Long, String>, Map<Long, Offer>) -> Unit) = afterWrites {
         val stops = ArrayList<Stop>(); val people = HashMap<Long, String>(); val offers = LinkedHashMap<Long, Offer>()
         try {
             for (r in rows("SELECT s.*, p.name AS person, n.instructions, n.code FROM stops s LEFT JOIN people p ON p.stop_id = s.id " +
@@ -427,7 +465,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
     }
 
     /** Works out the current dash from saved screens, for an overlay that has just started. */
-    fun shiftSoFar(ready: (Shift?) -> Unit) = io.execute {
+    fun shiftSoFar(ready: (Shift?) -> Unit) = afterWrites {
         var found: Shift? = null
         try {
             val g = Glance()
@@ -519,6 +557,18 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             line(header)
             each(sql) { c -> line(Format.csv(listOf(utc(c.getLong(0))) + (0 until c.columnCount).map { c.getString(it) })) }
         }
+        file("drives.csv") { line ->
+            line("offer_started_ms,accepted_ms,finished_ms,miles_driven,share_of_route_known,miles_estimated,minutes_taken,minutes_estimated,pay_offered_cents,pay_final_cents")
+            each(Schema.DRIVES) { c ->
+                val a = c.getLong(1); val b = c.getLong(2); val r = route(a, b)
+                fun f(v: Double?) = v?.let { String.format(Locale.US, "%.2f", it) }
+                line(Format.csv(listOf(c.getLong(0), a, b, f(r?.miles), f(r?.covered), c.getString(3), f((b - a) / 60_000.0), c.getString(4), c.getString(5), c.getString(6))))
+            }
+        }
+        file("locations.csv") { line ->
+            line("fix_utc,fix_ms,provider,lat,lon,accuracy,speed,bearing,altitude,read_ms")
+            each(Schema.POINTS) { c -> line(Format.csv(listOf(utc(c.getLong(0))) + (0 until c.columnCount).map { c.getString(it) })) }
+        }
         file("screens.jsonl") { line ->
             // Read one at a time: a single long screen could overflow a shared cursor.
             val ids = ArrayList<Long>()
@@ -542,7 +592,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
     companion object {
         private const val RESUME_MS = 3 * 3_600_000L
         /** Raise this when the reader improves, so saved screens are read again. */
-        private const val READER = 8
+        private const val READER = 9
         @Volatile private var instance: Store? = null
         fun get(context: Context): Store = instance ?: synchronized(this) {
             instance ?: Store(context.applicationContext).also { instance = it }

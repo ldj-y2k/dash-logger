@@ -16,13 +16,15 @@ data class Spot(val x: Float, val y: Float) {
 /** Money earned this dash and when it began. */
 data class Shift(val startMs: Long, val cents: Int, val seenMs: Long)
 
-/**
- * Decides what the small overlay says. Hidden unless the screen is on a short list of safe ones,
- * so store staff and customers do not see it, and an unfamiliar Dasher screen shows nothing.
- */
+/** Decides what the small overlay says. During a dash it is hidden only inside a store and in chats. */
 class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) {
     private var offer: Offer? = null
     private var inStore = false
+    /** This store's order is picked up, so the next drive means you have left. */
+    private var pickedUp = false
+    var onDash = false; private set
+    /** Inside a store or a chat, where nothing extra should show. */
+    var hidden = false; private set
     private var shown: String? = null
     private var blankSince = 0L
     private var candidate: Pair<Int, Long>? = null
@@ -34,7 +36,13 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
     /** For a logger that restarts while you are at a store. */
     fun resume(atStore: Boolean) { inStore = inStore || atStore }
 
-    fun click(label: String) { if (label == "Arrived at store") { inStore = true; shown = null } }
+    fun click(label: String) {
+        when (label) {
+            "Arrived at store" -> { inStore = true; pickedUp = false; shown = null }
+            "Start pickup" -> pickedUp = false
+            "Confirm pickup" -> pickedUp = true
+        }
+    }
 
     /** What to show, or null for nothing. Call with an empty list when Dasher is not on screen. */
     fun frame(now: Long, nodes: List<Node>): String? {
@@ -46,20 +54,25 @@ class Glance(var shift: Shift? = null, private val saved: (Shift) -> Unit = {}) 
         earned(now, type, nodes)
         when {
             type == "Waiting for offers" || type == "Drop-off: driving" || type == "Drop-off: overview" -> inStore = false
+            type == "Pickup: driving" && pickedUp -> { inStore = false; pickedUp = false }
             type.startsWith("Pickup:") && type != "Pickup: driving" && nodes.any { it.label in AT_STORE } -> inStore = true
             type in IN_STORE -> inStore = true
         }
+        if (type == "Home") onDash = false
+        else if (type == "Waiting for offers" || type.startsWith("Offer") || type.startsWith("Pickup") || type.startsWith("Drop-off") || type == "Dash menu") onDash = true
         if (type != "Blank or loading") blankSince = 0L else if (blankSince == 0L) blankSince = now
-        shown = when (type) {
-            "Offer" -> { val o = OfferReader.read(nodes); val r = o?.let { rate(it) }
+        // A typing box means a chat, even one with no messages yet.
+        val chat = type.startsWith("Chat") || nodes.any { it.extra["input"] == "true" }
+        hidden = inStore || chat
+        shown = when {
+            type == "Offer" -> { val o = OfferReader.read(nodes); val r = o?.let { rate(it) }
                 // While it reloads, part of the offer can be missing.
                 if (r != null) { offer = o; r } else shown?.takeIf { it.startsWith("Offer") } }
-            "Offer: decline prompt", "Offer: item list" -> offer?.let { rate(it) }
-            "Waiting for offers", "Pickup: driving", "Drop-off: driving", "Drop-off: overview" -> if (inStore) null else shiftRate(now)
-            // Dasher draws the map in pieces and blinks between screens. Keep what was there, never bring it back.
-            "Driving: map only" -> if (inStore || shown == null || shown!!.startsWith("Offer")) null else shiftRate(now)
-            "Blank or loading" -> if (inStore || now - blankSince > BLANK_MS) null else shown
-            else -> null
+            type == "Offer: decline prompt" || type == "Offer: item list" -> offer?.let { rate(it) }
+            inStore || chat || !onDash -> null
+            // Dasher blinks between screens. Keep what was there, hidden or not.
+            type == "Blank or loading" && now - blankSince <= BLANK_MS -> shown
+            else -> shiftRate(now)
         }
         return shown
     }

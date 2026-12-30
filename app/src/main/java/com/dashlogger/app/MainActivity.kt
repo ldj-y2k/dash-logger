@@ -69,13 +69,14 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(WatchService.OVERLAY, on).apply(); if (on) preview() }
         })
         body.addView(text("Offers: pay per mile and estimated pay per hour. Between offers: pay per hour for this dash, waiting included. " +
-            "Hidden from \"Arrived at store\" until the delivery screen appears. Drag the label to move it, but keep it off Accept and Decline: it catches taps that land on it.", 14f))
+            "Hidden inside a store and in chats. Drag the label to move it, but keep it off Accept and Decline: it catches taps that land on it.", 14f))
         prefs.getString(WatchService.OVERLAY_NOTE, null)?.let {
             body.addView(text("Overlay on Dasher: $it (since ${time(prefs.getLong(WatchService.OVERLAY_NOTE_AT, 0))})", 14f))
         }
         body.addView(LinearLayout(this).apply {
             for ((label, reset) in listOf("Show a sample" to false, "Reset position" to true)) addView(button(label) { preview(reset) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         })
+        gpsSection(prefs)
         body.addView(button("Screen types") { startActivity(Intent(this, DetailActivity::class.java).putExtra(DetailActivity.TYPES, true)) })
         body.addView(button("Export") { startExport() })
         body.addView(button("Delete saved screens") { confirmDelete() })
@@ -89,6 +90,65 @@ class MainActivity : Activity() {
         body.addView(text("Tap an offer to see everything saved about it. Mark what you did when you're parked.", 14f))
         if (offers.isEmpty()) body.addView(text("No offers yet.", 16f).apply { setPadding(0, dp(12), 0, 0) })
         offers.forEach { body.addView(offerView(it)) }
+    }
+
+    private fun gpsSection(prefs: android.content.SharedPreferences) {
+        val feed = GpsFeed.get(this)
+        body.addView(text("GPSLogger", 20f, true).apply { setPadding(0, dp(20), 0, 0) })
+        if (feed.folder == null) {
+            body.addView(text("Connect GPSLogger's folder to get miles driven for each delivery, and a warning if you're dashing while it isn't recording.", 14f))
+            body.addView(button("Connect GPSLogger's folder") { connectGps() })
+            return
+        }
+        val status = text("Checking\u2026", 14f)
+        body.addView(status)
+        feed.poll { runOnUiThread { status.text = gpsStatus(feed) } }
+        body.addView(Switch(this).apply {
+            text = "Warn me if it isn't recording"; textSize = 16f; isChecked = prefs.getBoolean(WatchService.GPS_ALERT, true)
+            setPadding(0, dp(12), 0, dp(4))
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(WatchService.GPS_ALERT, on).apply() }
+        })
+        body.addView(text("Only during a dash. On the warning, tap to open GPSLogger, or hold to silence it for that dash.", 14f))
+        body.addView(LinearLayout(this).apply {
+            val half = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addView(button("Test the warning") {
+                val s = WatchService.running
+                if (s != null) s.testAlert() else Toast.makeText(this@MainActivity, "Turn logging on first.", Toast.LENGTH_SHORT).show()
+            }, half)
+            addView(button("Change folder") { connectGps() }, half)
+        })
+        body.addView(button("Delete saved locations") {
+            AlertDialog.Builder(this).setTitle("Delete saved locations?")
+                .setMessage("This deletes Dash Logger's copy of your route. GPSLogger's own files stay. This can't be undone here.")
+                .setPositiveButton("Delete") { _, _ -> store.deletePoints(); refresh() }.setNegativeButton("Cancel", null).show()
+        })
+    }
+
+    private fun gpsStatus(feed: GpsFeed): String {
+        feed.problem?.let { return it }
+        if (feed.lastWrite == 0L) return "Connected. No points yet."
+        val s = (System.currentTimeMillis() - feed.lastWrite) / 1000
+        return if (s < 45) "Recording. Last point ${Math.max(0, s)} s ago." else "Not recording. Last point ${time(feed.lastWrite)}."
+    }
+
+    private fun connectGps() {
+        val path = GpsFeed.savedTo(this)
+        if (path != null && GpsFeed.offLimits(path)) {
+            AlertDialog.Builder(this).setTitle("GPSLogger's folder is off limits")
+                .setMessage("It saves to:\n$path\n\nAndroid doesn't let other apps open that folder. In GPSLogger, go to Logging details > Save to folder and choose " +
+                    "a new folder, such as Documents/GPSLogger. Then come back here.")
+                .setPositiveButton("Open GPSLogger") { _, _ -> Alert.openLogger(this) }.setNeutralButton("Pick a folder anyway") { _, _ -> pickFolder(null) }
+                .setNegativeButton("Cancel", null).show()
+        } else pickFolder(path)
+    }
+
+    private fun pickFolder(path: String?) {
+        if (path != null) Toast.makeText(this, "Choose this folder: $path", Toast.LENGTH_LONG).show()
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        val inside = path?.removePrefix("/storage/emulated/0/")?.removePrefix("/sdcard/")?.trim('/')
+        if (inside != null && !inside.startsWith("storage/")) i.putExtra("android.provider.extra.INITIAL_URI",
+            android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$inside"))
+        startActivityForResult(i, FOLDER)
     }
 
     private fun preview(reset: Boolean = false) {
@@ -163,6 +223,11 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
+        if (requestCode == FOLDER && resultCode == RESULT_OK && uri != null) {
+            try { GpsFeed.get(this).connect(uri) } catch (e: Exception) { Toast.makeText(this, "Couldn't connect: ${e.message}", Toast.LENGTH_LONG).show() }
+            refresh()
+            return
+        }
         if (requestCode != EXPORT || resultCode != RESULT_OK || uri == null) return
         store.io.execute {
             val message = try {
@@ -178,7 +243,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Delete saved screens?")
             .setMessage("This deletes the saved Dasher screens, taps and notifications, including customer names and addresses. " +
-                "Your offers, deliveries, addresses, instructions and messages stay. This can't be undone.")
+                "Your offers, deliveries, addresses, instructions, messages and locations stay. This can't be undone.")
             .setPositiveButton("Delete") { _, _ -> store.deleteScreens(); refresh() }
             .setNegativeButton("Cancel", null)
             .show()
@@ -195,6 +260,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val EXPORT = 1
+        private const val FOLDER = 2
         private val GUESSES = mapOf("declined" to "declined", "timed_out" to "timed out", "likely_accepted" to "accepted", "accepted" to "accepted (confirmed)", "unclear" to "not sure")
         private val LEVELS = listOf("easy" to "Easy", "normal" to "Normal", "hard" to "Hard")
         private val CHOICES = listOf("accepted" to "Accepted", "declined" to "Declined", "timed_out" to "Timed out", "unsure" to "Not sure")

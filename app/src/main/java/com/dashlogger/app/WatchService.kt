@@ -24,6 +24,48 @@ class WatchService : AccessibilityService() {
         }
     }
     private var previewUntil = 0L
+    private val feed by lazy { GpsFeed.get(this) }
+    private val gpsAlarm = GpsAlarm()
+    private val alert by lazy { Alert(this) { gpsAlarm.silence(); store.health(System.currentTimeMillis(), "gps_warning_silenced") } }
+    private var dasherSeen = 0L
+    private var warned = false
+    private var testUntil = 0L
+    /** Follows GPSLogger's file during a dash. */
+    private val gps = object : Runnable {
+        override fun run() {
+            if (feed.folder != null && glance.onDash) feed.poll { handler.post { checkGps() } } else if (System.currentTimeMillis() > testUntil) checkGps()
+            handler.postDelayed(this, GPS_MS)
+        }
+    }
+
+    private fun checkGps() {
+        val now = System.currentTimeMillis()
+        if (now < testUntil) return
+        val on = feed.folder != null && prefs.getBoolean(GPS_ALERT, true)
+        val s = gpsAlarm.check(now, on && glance.onDash, dasherSeen, feed.lastWrite, glance.hidden)
+        if (s.warn != warned) {
+            warned = s.warn
+            store.health(now, if (warned) "gps_warning" else "gps_warning_over", "last_point_ms=${feed.lastWrite}")
+        }
+        if (s.buzz) alert.buzz()
+        showAlert()
+    }
+
+    private fun showAlert() {
+        try { if (warned && !glance.hidden && dasherInFront()) { alert.show(); watchFront() } else alert.hide() } catch (e: Exception) {
+            android.util.Log.e("DashLogger", "warning failed", e)
+            store.health(System.currentTimeMillis(), "gps_warning_failed", e.toString().take(200))
+        }
+    }
+
+    /** Shows and sounds the warning for a few seconds. */
+    fun testAlert() {
+        testUntil = System.currentTimeMillis() + 6_000
+        alert.show(); alert.buzz()
+        handler.postDelayed({ testUntil = 0; alert.hide(); checkGps() }, 6_000)
+    }
+
+    private fun watchFront() { handler.removeCallbacks(lookout); handler.postDelayed(lookout, LOOKOUT_MS) }
     private val glance by lazy {
         val start = prefs.getLong(SHIFT_START, 0)
         Glance(if (start == 0L) null else Shift(start, prefs.getInt(SHIFT_CENTS, 0), prefs.getLong(SHIFT_SEEN, 0))) {
@@ -33,9 +75,9 @@ class WatchService : AccessibilityService() {
     /** While the label is up, checks every second that Dasher is still in front. */
     private val lookout = object : Runnable {
         override fun run() {
-            if (!overlay.showing) return
+            if (!overlay.showing && !alert.showing) return
             val now = System.currentTimeMillis()
-            if (now >= previewUntil && !dasherInFront()) { glance.frame(now, emptyList()); overlay.hide() } else handler.postDelayed(this, LOOKOUT_MS)
+            if (now >= previewUntil && now >= testUntil && !dasherInFront()) { glance.frame(now, emptyList()); overlay.hide(); alert.hide() } else handler.postDelayed(this, LOOKOUT_MS)
         }
     }
     private var lastAlive = 0L
@@ -73,6 +115,8 @@ class WatchService : AccessibilityService() {
         handler.removeCallbacks(alive)
         lastAlive = 0
         alive.run()
+        handler.removeCallbacks(gps)
+        gps.run()
     }
 
     private fun version(pkg: String): String =
@@ -105,7 +149,7 @@ class WatchService : AccessibilityService() {
         val src = event.source
         val typed = src?.isEditable == true || event.className?.contains("EditText") == true
         val label = if (typed) null else event.text?.joinToString(" ")?.ifBlank { null } ?: src?.text?.toString()
-        if (label != null) { glance.click(label); if (label == "Arrived at store") overlay.hide() }
+        if (label != null) { glance.click(label); if (label == "Arrived at store") { overlay.hide(); alert.hide() } }
         tracker.click(System.currentTimeMillis(), Node(
             src?.let { shortId(it) }, label, event.contentDescription?.toString(), event.className?.toString(),
         ))
@@ -146,6 +190,8 @@ class WatchService : AccessibilityService() {
     private fun label(now: Long, nodes: List<Node>) {
         // Read every frame even when the overlay is off, so the shift total is right when it is turned on.
         val text = glance.frame(now, nodes)
+        if (nodes.isNotEmpty()) dasherSeen = now
+        if (warned || alert.showing) if (now >= testUntil) showAlert()
         if (now < previewUntil) return
         val on = prefs.getBoolean(OVERLAY, true); val front = dasherInFront()
         put(if (on && front) text else null)
@@ -191,7 +237,7 @@ class WatchService : AccessibilityService() {
         if ((getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager).isKeyguardLocked) return false
         val apps = windows.filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
         val front = apps.firstOrNull { it.isActive } ?: apps.maxByOrNull { it.layer } ?: return false
-        val name = front.root?.packageName?.toString() ?: return overlay.showing // Briefly unreadable: leave it as it was.
+        val name = front.root?.packageName?.toString() ?: return overlay.showing || alert.showing // Briefly unreadable: leave it as it was.
         return name == DASHER
     }
 
@@ -256,6 +302,7 @@ class WatchService : AccessibilityService() {
         store.health(System.currentTimeMillis(), "logger_off")
         handler.removeCallbacksAndMessages(null)
         overlay.hide()
+        alert.hide()
         running = null
         super.onDestroy()
     }
@@ -266,6 +313,7 @@ class WatchService : AccessibilityService() {
         const val LAST_SEEN = "last_seen"
         const val EVERYTHING = "everything"
         const val OVERLAY = "overlay"
+        const val GPS_ALERT = "gps_alert"
         const val OVERLAY_NOTE = "overlay_note"
         const val OVERLAY_NOTE_AT = "overlay_note_at"
         /** The service while it is on, so the app can show a preview. */
@@ -276,6 +324,7 @@ class WatchService : AccessibilityService() {
         private const val SHIFT_START = "shift_start"
         private const val SHIFT_CENTS = "shift_cents"
         private const val SHIFT_SEEN = "shift_seen"
+        private const val GPS_MS = 10_000L
         private const val LOOKOUT_MS = 1_000L
         private const val PREVIEW_MS = 10_000L
         private const val LAST_ALIVE = "last_alive"
