@@ -146,7 +146,10 @@ class Trips(private val sink: Sink) {
     private var lastTrip: Pair<Long, Map<Long, Offer>>? = null
     private val customerOffer = HashMap<String, Long>()
     private val customerPickup = HashMap<String, Long>()
-    private val savedItems = HashMap<Long, List<Item>>()
+    /** Per pickup and customer: one store can hold orders for several. */
+    private val savedItems = HashMap<Pair<Long, String?>, List<Item>>()
+    private val counts = HashMap<Pair<Long, String?>, Int>()
+    private val lastCustomer = HashMap<Long, String>()
     private val savedMessages = HashSet<String>()
     private var stepsSeen = false
     private var issue: String? = null
@@ -360,8 +363,15 @@ class Trips(private val sink: Sink) {
     private fun items(nodes: List<Node>, leg: Leg) {
         val c = current ?: return
         val total = nodes.firstOrNull { it.id == "items_title_v2" }?.label?.let { Regex("""(\d+) items?""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
-        if (c.kind == "pickup" && total != null && c.itemCount != total) save(c.copy(itemCount = total))
         if (c.kind != "pickup") return
+        leg.customer?.let { lastCustomer[c.id] = it }
+        val whose = c.id to lastCustomer[c.id]
+        if (total != null) {
+            if (whose.second != null) counts.remove(c.id to null)
+            counts[whose] = total
+            val all = counts.filterKeys { it.first == c.id }.values.sum()
+            if (c.itemCount != all) save(c.copy(itemCount = all))
+        }
         val found = ArrayList<Item>()
         var count = 1
         for (n in nodes) when (n.id) {
@@ -370,9 +380,9 @@ class Trips(private val sink: Sink) {
             "order_item_instructions" -> if (found.isNotEmpty() && n.label.isNotEmpty()) found[found.size - 1] = found.last().copy(note = n.label)
         }
         // The list scrolls, so keep the fullest view.
-        if (found.isEmpty() || found.size < (savedItems[c.id]?.size ?: 0) || found == savedItems[c.id]) return
-        savedItems[c.id] = found
-        sink.items(c.id, c.offerStartedMs ?: 0L, leg.customer, found)
+        if (found.isEmpty() || found.size < (savedItems[whose]?.size ?: 0) || found == savedItems[whose]) return
+        savedItems[whose] = found
+        sink.items(c.id, c.offerStartedMs ?: 0L, whose.second, found)
     }
 
     private fun messages(now: Long, nodes: List<Node>) {
@@ -399,6 +409,9 @@ class Trips(private val sink: Sink) {
             val out = ArrayList<Item>()
             for (n in nodes) when (n.id) {
                 "title_text_view" -> if (n.label.isNotEmpty()) out.add(Item(n.label, 1))
+                // Chosen options, one per line. Some stores repeat the item's own name here.
+                "description_text_view" -> if (out.isNotEmpty() && n.label.isNotEmpty() && !n.label.contains(out.last().name.trimEnd('.', '\u2026').take(30), true))
+                    out[out.size - 1] = out.last().let { it.copy(note = listOfNotNull(it.note, n.label).joinToString("\n")) }
                 "quantity" -> Regex("""\d+""").find(n.label)?.value?.toIntOrNull()?.let { if (out.isNotEmpty()) out[out.size - 1] = out.last().copy(count = it) }
             }
             return out

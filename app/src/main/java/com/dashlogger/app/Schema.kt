@@ -58,6 +58,19 @@ object Schema {
         "ALTER TABLE points ADD COLUMN charging INTEGER", "DELETE FROM gps_files",
         "CREATE TABLE checks (offer_started_ms INTEGER PRIMARY KEY, verdict TEXT NOT NULL, marked_ms INTEGER NOT NULL)",
     )
+    /** Added in 0.10: items per customer, demand over time, and the offer history from Ratings. */
+    val V12 = listOf(
+        "ALTER TABLE items ADD COLUMN part INTEGER NOT NULL DEFAULT 0",
+        "CREATE TABLE parts (stop_id INTEGER NOT NULL, part INTEGER NOT NULL, name TEXT, PRIMARY KEY (stop_id, part))",
+        "ALTER TABLE offers ADD COLUMN map_labels TEXT",
+        "CREATE TABLE signals (kind TEXT NOT NULL, from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (kind, from_ms))",
+        "CREATE TABLE past_offers (viewed_ms INTEGER NOT NULL, tab TEXT NOT NULL, part INTEGER NOT NULL, position INTEGER NOT NULL, " +
+            "store TEXT, day TEXT, result TEXT, PRIMARY KEY (viewed_ms, tab, part, position))",
+        // The offline map, read from a file in GPSLogger's folder.
+        "CREATE TABLE map_file (id INTEGER PRIMARY KEY, text TEXT NOT NULL, loaded_ms INTEGER NOT NULL)",
+    )
+    const val SIGNALS = "SELECT kind, from_ms, to_ms, value FROM signals ORDER BY from_ms, kind"
+    const val PAST = "SELECT viewed_ms, tab, part, position, store, day, result FROM past_offers ORDER BY viewed_ms, tab, part, position"
     const val POINTS = "SELECT fix_ms, provider, lat, lon, accuracy, speed, bearing, altitude, charging, read_ms FROM points ORDER BY fix_ms"
     /** Offers you accepted, from accepting until the last drop-off or being unassigned. */
     const val DRIVES = "SELECT o.started_ms, o.ended_ms, MAX(COALESCE(s.done_ms, s.unassigned_ms)) AS finished, o.miles, o.minutes, o.pay_cents, o.final_cents FROM offers o " +
@@ -92,8 +105,10 @@ object Schema {
         "s.item_count,s.handoff,s.calls,s.texts,s.priority,s.customer_hint,s.unassigned_ms,s.unassign_issue,s.unassign_reason,s.completion_protected,s.store_alert,s.difficulty"
     const val STOPS = "SELECT $STOP_COLS, (s.done_ms - s.arrived_ms) / 1000, p.name, n.instructions, n.code FROM stops s " +
         "LEFT JOIN people p ON p.stop_id = s.id LEFT JOIN notes n ON n.stop_id = s.id ORDER BY s.id"
-    val STOP_HEADER = "first_seen_utc,first_seen_local," + STOP_COLS.replace("s.", "") + ",seconds_at_stop,customer_name,instructions,code"
-    const val ITEMS = "SELECT stop_id, offer_started_ms, name, count, request, note FROM items ORDER BY id"
+    val STOP_HEADER = "first_seen_utc,first_seen_local," + STOP_COLS.replace("s.", "") + ",seconds_at_stop,customer_name,instructions,code,at_apartments"
+    const val ITEMS = "SELECT i.stop_id, i.offer_started_ms, i.name, i.count, i.request, i.note, i.part, " +
+        "(SELECT s.customer_id FROM stops s JOIN people q ON q.stop_id = s.id JOIN parts p ON p.stop_id = i.stop_id AND p.part = i.part " +
+        "WHERE s.pickup_id = i.stop_id AND q.name = p.name LIMIT 1) FROM items i ORDER BY i.id"
     const val EARNINGS = "SELECT dash, position, dash_start_ms, dash_end_ms, title, total_cents, first_total_cents, doordash_cents, base_cents, " +
         "peak_cents, tip_cents, offer_started_ms, first_seen_ms, seen_ms FROM earnings ORDER BY dash_start_ms, position"
     const val TIPS = "SELECT source, offer_started_ms, dash, position, store, cents FROM tips ORDER BY rowid"
@@ -106,7 +121,7 @@ object Schema {
     private const val COLS = "started_ms,utc_offset_min,last_seen_ms,ended_ms,end_reason,dd_offer_id,pay_cents,miles," +
         "store,store_count,deliver_by,may_pay_more,platinum,found_by,decision,decision_marked_ms," +
         "store_address,stops,minutes,tips_included,countdown_start,seconds_left,decline_prompts,decline_note,acceptance_rate,outcome_guess," +
-        "pins,offered_items,badge,returned_from_ms,returned_why,idle_since_ms,idle_from,zone_wait,final_cents,final_base_cents,final_peak_cents,final_tip_cents,paused_store"
+        "pins,offered_items,badge,returned_from_ms,returned_why,idle_since_ms,idle_from,zone_wait,final_cents,final_base_cents,final_peak_cents,final_tip_cents,paused_store,map_labels"
     const val OFFERS = "SELECT $COLS FROM offers ORDER BY started_ms"
     const val OFFER_HEADER = "started_utc,started_local,$COLS"
     const val CLICKS = "SELECT at_ms, NULLIF(offer_started_ms, 0), view_id, label, class FROM clicks ORDER BY id"

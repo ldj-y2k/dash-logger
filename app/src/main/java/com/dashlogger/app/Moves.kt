@@ -8,13 +8,13 @@ data class Visit(val from: Long, val to: Long, val door: Boolean = false)
 
 data class Move(val from: Long, val to: Long, val doing: Doing, val meters: Double)
 
-data class Split(val moves: List<Move>) {
+data class Split(val moves: List<Move>, val lights: List<LightStop> = emptyList()) {
     fun ms(d: Doing) = moves.filter { it.doing == d }.sumOf { it.to - it.from }
     fun miles(d: Doing) = moves.filter { it.doing == d }.sumOf { it.meters } / 1609.344
 }
 
 /** Miles, and what you were doing, between two times. */
-class Trip(val route: Track.Route?, val split: Split?)
+class Trip(val route: Track.Route?, val split: Split?, val mapped: Boolean = false)
 
 /**
  * Sorts a stretch of time into driving, on foot, waiting and unsure.
@@ -26,7 +26,7 @@ class Trip(val route: Track.Route?, val split: Split?)
 object Moves {
     private class Sec(val s: Long, val point: Point?, val charging: Boolean?) { var speed = 0.0; var known = true; var still: Boolean? = null; var carried = false; var doing: Doing? = null }
 
-    fun split(points: List<Point>, visits: List<Visit>, from: Long, to: Long): Split? {
+    fun split(points: List<Point>, visits: List<Visit>, from: Long, to: Long, map: AreaMap? = null): Split? {
         if (to - from < 5_000) return null
         val a = from / 1000; val n = ((to / 1000) - a + 1).toInt()
         if (n > 86_400) return null
@@ -43,11 +43,11 @@ object Moves {
         }
         if (best.count { it != null } < 5) return null
         val secs = fill(a, n, best, heard, plug)
-        drives(secs, visits)
+        drives(secs, visits, map)
         carried(secs, visits)
         stops(secs, visits)
         tidy(secs)
-        return Split(join(secs, from, to))
+        return Split(join(secs, from, to), if (map == null) emptyList() else lights(secs, map))
     }
 
     private fun fill(a: Long, n: Int, best: Array<Point?>, heard: BooleanArray, plug: Array<Boolean?>): List<Sec> {
@@ -85,7 +85,7 @@ object Moves {
         visits.any { s * 1000 >= it.from - before && s * 1000 <= it.to + after }
 
     /** Anything too fast for walking is a drive, along with the slow parts joined to it. */
-    private fun drives(secs: List<Sec>, visits: List<Visit>) {
+    private fun drives(secs: List<Sec>, visits: List<Visit>, map: AreaMap?) {
         var i = 0
         while (i < secs.size) {
             if (secs[i].speed < FAST) { i++; continue }
@@ -112,10 +112,33 @@ object Moves {
             val out = (i..e).any { during(visits, secs[it].s) } || (i > 0 && secs[i - 1].charging == true && (i..e).any { secs[it].charging == false })
             val seen = (i..e).mapNotNull { secs[it].still }
             val parked = seen.size >= 5 && seen.count { it } >= seen.size * 0.8
-            val limit = if (parked || (i..e).all { secs[it].charging == true }) TRAFFIC_STILL else TRAFFIC
+            // A longer stop in a parking lot is a wait, and one at a light is traffic even if you handled the phone.
+            val spot = (i..e).firstNotNullOfOrNull { secs[it].point }
+            val light = spot?.let { map?.light(it.lat, it.lon) }?.second
+            val lot = spot != null && map?.inLot(spot.lat, spot.lon) == true && (light == null || light > IN_LINE)
+            val limit = if (lot) TRAFFIC else if (light != null || parked || (i..e).all { secs[it].charging == true }) TRAFFIC_STILL else TRAFFIC
             if (inside && !out && e - i < limit) for (k in i..e) secs[k].doing = Doing.DRIVING
             i = e + 1
         }
+    }
+
+    /** Standing still at a traffic light, during a drive. Creeping forward in the line stays one stop. */
+    private fun lights(secs: List<Sec>, map: AreaMap): List<LightStop> {
+        val out = ArrayList<LightStop>(); var ended = 0L; var i = 0
+        while (i < secs.size) {
+            if (secs[i].doing != Doing.DRIVING || secs[i].speed >= STOPPED) { i++; continue }
+            var e = i; while (e < secs.size - 1 && secs[e + 1].doing == Doing.DRIVING && secs[e + 1].speed < STOPPED) e++
+            val p = (i..e).firstNotNullOfOrNull { secs[it].point }; val n = e - i + 1
+            val name = if (n < 4 || p == null) null else map.light(p.lat, p.lon)?.first
+            if (name != null) {
+                val last = out.lastOrNull()
+                if (last != null && last.light == name && secs[i].s - ended < 45) out[out.size - 1] = last.copy(seconds = last.seconds + n)
+                else out.add(LightStop(secs[i].s * 1000, name, n))
+                ended = secs[e].s
+            }
+            i = e + 1
+        }
+        return out
     }
 
     private fun lastFast(secs: List<Sec>, e: Int): Int { var k = e; while (k > 0 && secs[k].speed < FAST) k--; return k }
@@ -197,6 +220,8 @@ object Moves {
     private const val WALK = 10
     private const val TRAFFIC = 100
     private const val TRAFFIC_STILL = 240
+    private const val STOPPED = 0.5
+    private const val IN_LINE = 50.0
     private const val SILENT = 20
     private const val WANDER = 45
     private const val BLINK = 8

@@ -1,6 +1,6 @@
-# Dash Logger 0.9
+# Dash Logger 0.11
 
-## [Download dash-logger-0.9.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.9.apk)
+## [Download dash-logger-0.11.apk](https://github.com/ldj-y2k/dash-logger/raw/main/dash-logger-0.11.apk)
 
 Logs the offers shown in the Dasher app, the Dasher screens around them, and Dasher notifications. It never taps or changes anything in Dasher, and has no internet or location permission.
 
@@ -38,6 +38,14 @@ Dash Logger can follow the CSV file that [GPSLogger](https://gpslogger.app) writ
 
 **Screen types** on the main page lists every kind of Dasher screen that has been saved, how often and when. New or changed screens appear under **Not recognized**. The names are also in `screen_types.csv`, and as `type` on each line of `screens.jsonl`.
 
+## Offline map (optional)
+
+Put a file named `dash-map.csv` in GPSLogger's folder and Dash Logger will know about traffic lights, parking lots and apartment buildings near you. It needs no internet, and no map comes with the app, so the app says nothing about where you drive. The app keeps its own copy, and reads the file again if you change it.
+
+The first line must be `kind,name,south,west,north,east`. After that, `light` lines need a name, latitude (south) and longitude (west). `parking` and `apartments` lines need all four edges.
+
+With a map, each order shows the time stopped at each light and whether the drop-off was at an apartment building. A longer stop in a parking lot counts as waiting, and one at a light counts as driving. OpenStreetMap is a good source; credit it if you share the file.
+
 ## What the export holds
 
 - `offers.csv`: one row per offer.
@@ -59,12 +67,17 @@ Dash Logger can follow the CSV file that [GPSLogger](https://gpslogger.app) writ
   - `store_alert` is a warning such as "Have staff check DoorDash tablet".
   - `offer_started_ms` matches `offers.csv`. `pickup_id` is the pickup a drop-off came from.
 - `customers.csv`: visits, average time and difficulty for each customer ID.
-- `items.csv`: order items. `note` is everything shown under the item, mostly menu choices. `request` is only what the customer wrote. `stop_id` is the pickup, or the offer if you opened the list before accepting.
+- `items.csv`: order items. `note` is everything shown under the item, mostly menu choices. `request` is only what the customer wrote. `stop_id` is the pickup, or the offer if you opened the list before accepting. When one store has orders for several customers, `order_part` (0, 1, ...) keeps them apart and `customer_id` says whose they are, once the drop-off is known.
+- `signals.csv`: what Dasher said about demand, and from when to when. `zone_wait` is its "Zone offer wait" in minutes, `place` is whether it called your spot good or pointed to a hotspot, `peak_pay` is the bonus per order, `peak_pay_promos` lists each running promo, and `busy` is its rush messages. It only covers times when Dasher was showing them.
+- `past_offers.csv`: your last 100 offers as listed in Ratings, one list per tab and visit (`viewed_ms`), newest first. Open Acceptance rate > View all offers and scroll through the Accepted and Declined tabs to fill it. If you scroll too fast, a list is split into parts (`part`), because something may be missing in between.
 - `tips.csv`: tip per store. `summary` comes from the end-of-delivery screen, `earnings` from the dash's page in Earnings.
 - `earnings.csv`: pay for each offer on a dash's page in Earnings, newest first. `first_total_cents` is the total when first seen, so a difference from `total_cents` means the pay changed later. `offer_started_ms` is filled only when exactly one logged offer fits.
 - `messages.csv`: chat text. `support` is 1 for DoorDash support.
+- `map_labels` in `offers.csv` is what the offer's map showed about demand, such as "Very busy" and "+$1".
 - New in `offers.csv`: `outcome_guess` can be `accepted` (confirmed by the pickup screen); `returned_from_ms` and `returned_why` when an offer came back; `idle_since_ms` is when your last drop-off ended, or when you started waiting; `final_cents`, `final_base_cents` and `final_peak_cents` come from the end-of-delivery summary.
 - `drives.csv`: miles and minutes by activity, for each accepted order and for the time between orders. `share_recorded` below 1 means GPSLogger was silent for part of it.
+- `lights.csv`: each stop at a traffic light, with the seconds spent standing still. `light_stops` and `minutes_at_lights` in `drives.csv` add them up. Empty without a map.
+- `at_apartments` in `stops.csv` is 1 if a drop-off was at a mapped apartment building, 0 if not, and empty without a map or a good position. 0 only means the map doesn't call it apartments.
 - `moves.csv`: the timeline behind it. These labels are recalculated on every export.
 - `locations.csv`: every point read from GPSLogger. `fix_ms` is when the position was measured, `read_ms` when Dash Logger read it.
 - `screens.jsonl`: the last screen before the offer (`before`), the offer, its final frame (`offer_last`), and new screens for 2 minutes after (`after`).

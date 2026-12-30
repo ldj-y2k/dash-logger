@@ -36,7 +36,9 @@ class GpsFeed private constructor(private val context: Context) {
         if (!busy.compareAndSet(false, true)) { done(); return }
         io.execute {
             try {
-                val files = list(tree)
+                val all = list(tree)
+                val files = all.filter { !AreaMap.isMap(it.name) }
+                all.filter { AreaMap.isMap(it.name) }.maxByOrNull { it.modified }?.let { if (read[it.name] != it.modified) { map(tree, it); read[it.name] = it.modified } }
                 problem = if (files.isEmpty()) "No CSV files in that folder" else null
                 val oldest = store.gpsNeededFrom()
                 for (f in files.sortedBy { it.modified }) if (f.modified >= oldest && read[f.name] != f.modified) {
@@ -62,6 +64,12 @@ class GpsFeed private constructor(private val context: Context) {
         val c = context.contentResolver.query(children, cols, null, null, null) ?: throw java.io.IOException("The folder did not open")
         c.use { while (it.moveToNext()) { val n = it.getString(0) ?: continue; if (n.endsWith(".csv", true)) out.add(Entry(n, it.getString(1), it.getLong(2))) } }
         return out
+    }
+
+    private fun map(tree: Uri, f: Entry) {
+        val text = context.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, f.id))?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return
+        val found = store.setMap(text)
+        store.health(System.currentTimeMillis(), if (found) "map_loaded" else "map_not_readable", store.map?.summary ?: f.name)
     }
 
     private fun read(tree: Uri, f: Entry) {

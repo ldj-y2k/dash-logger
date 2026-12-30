@@ -20,12 +20,17 @@ private class Memory : Sink {
     val stops = LinkedHashMap<Long, Stop>()
     val pay = HashMap<Long, FinalPay>()
     val items = HashMap<Long, List<Item>>()
+    val itemsFor = HashMap<String?, List<Item>>()
+    val signals = LinkedHashMap<Pair<String, Long>, Signal>()
+    var past: List<List<PastOffer>> = emptyList()
+    override fun signal(signal: Signal) { signals[signal.kind to signal.from] = signal }
+    override fun history(viewedMs: Long, tab: String, parts: List<List<PastOffer>>) { past = parts }
     val messages = ArrayList<String>()
     val earned = LinkedHashMap<Int, Earned>()
     override fun earned(atMs: Long, page: DashPage, index: Int, row: Earned) { earned[index] = row }
     override fun stop(stop: Stop) { stops[stop.id] = stop }
     override fun finalPay(offerStartedMs: Long, pay: FinalPay) { this.pay[offerStartedMs] = pay }
-    override fun items(key: Long, offerStartedMs: Long, customer: String?, items: List<Item>) { this.items[key] = items }
+    override fun items(key: Long, offerStartedMs: Long, customer: String?, items: List<Item>) { this.items[key] = items; itemsFor[customer] = items }
     override fun message(atMs: Long, stopId: Long, who: String, support: Boolean, text: String) { messages.add("$who:$text") }
     override fun offer(startedMs: Long, lastSeenMs: Long, endedMs: Long?, endReason: String?, offer: Offer) {
         offers[startedMs] = O(lastSeenMs, endedMs, endReason, offer)
@@ -271,6 +276,42 @@ fun main() {
     check("wobble with no visit is not walking", Moves.split(door, emptyList(), 0, 400_000)!!.ms(Doing.ON_FOOT) == 0L)
     check("long light, unplugged", Moves.split(stop(150..266, 0..0), emptyList(), 0, 400_000)!!.at(200) == Doing.DRIVING)
     check("a long wait is not a light", Moves.split(stop(50..350, 0..0), emptyList(), 0, 400_000)!!.at(200) == Doing.WAITING)
+    // The offline map. Degrees here are around latitude 10: 0.001 is about 110 m.
+    val area = AreaMap.read("kind,name,south,west,north,east\nlight,\"First St, at Oak\",10.01600,20.0,,\nparking,,10.0300,19.9990,10.0330,20.0010\napartments,,10.0500,19.9999,10.0502,20.0001\nparking,,bad\n")!!
+    check("map read: ${area.summary}", area.summary == "1 traffic lights, 1 parking lots, 1 apartment buildings" && AreaMap.read("lat,lon") == null)
+    check("map files told apart", AreaMap.isMap("dash-map.csv") && AreaMap.isMap("dash-map (1).csv") && !AreaMap.isMap("20261229.csv"))
+    check("map distances", area.light(10.0162, 20.0)?.first == "First St, at Oak" && area.light(10.018, 20.0) == null && area.inLot(10.031, 20.0) && !area.inLot(10.034, 20.0) && area.atApartments(10.05025, 20.0) && !area.atApartments(10.0505, 20.0))
+    // Stops 1800 m up the road at 150 s, 16.2 m short of nothing in particular: shift it onto the light or into the lot.
+    fun drive(len: Int, end: Double, v: Double) = (0..500).map { t -> val s = t - 150
+        Point(t * 1000L, "fused", end + (if (s < 0) s * 12.0 else if (s <= len) 0.0 else (s - len) * 12.0) / 111_195, 20.0, 3.0, if (s in 0..len) v else 12.0, null, null, null) }
+    fun of(len: Int, end: Double, v: Double, m: AreaMap?) = Moves.split(drive(len, end, v), emptyList(), 0, 500_000, m)!!
+    of(120, 10.0159, 0.2, area).let { check("at a light, phone handled: ${it.lights}", it.at(200) == Doing.DRIVING && it.lights.size == 1 && it.lights[0].seconds in 110..122) }
+    check("same stop without a map", of(120, 10.0159, 0.2, null).let { it.at(200) == Doing.WAITING && it.lights.isEmpty() })
+    check("wait in a lot", of(180, 10.0315, 0.0, area).at(200) == Doing.WAITING && of(180, 10.0315, 0.0, null).at(200) == Doing.DRIVING)
+    check("short stop in a lot", of(40, 10.0315, 0.0, area).at(170) == Doing.DRIVING)
+    // Two customers' orders from one store, one of them opened twice.
+    Memory().let { m -> val t = Trips(m); fun i(id: String?, s: String) = Node(id, s)
+        fun order(who: String, vararg names: String) = listOf(i(null, "Pick up by 6:38 PM"), i("user_name_label", "Pickup from"), i("user_name", "Test Grill"), i("customer_name", who),
+            i("items_title_v2", "${names.size} items")) + names.flatMap { listOf(i("order_item_count", "1 \u00d7"), i("order_item_name", it)) }
+        t.frame(1000, order("Ann B", "Lemonade", "Sub")); t.frame(2000, order("Bo C", "Sticks", "Sub")); t.frame(3000, order("Ann B", "Lemonade", "Sub"))
+        check("items kept per customer: ${m.itemsFor}", m.itemsFor["Ann B"]?.map { it.name } == listOf("Lemonade", "Sub") && m.itemsFor["Bo C"]?.map { it.name } == listOf("Sticks", "Sub"))
+        check("one pickup, both counted: ${m.stops}", m.stops.size == 1 && m.stops.values.first().itemCount == 4) }
+    Trips.offerItems(listOf(Node("title_text_view", "Smoothie"), Node("description_text_view", "Flavor: Mango"), Node("quantity", "2 x"),
+        Node("title_text_view", "Ground bar kit"), Node("description_text_view", "1 X Ground bar kit"), Node("quantity", "1 x"))).let {
+        check("item options: $it", it == listOf(Item("Smoothie", 2, "Flavor: Mango"), Item("Ground bar kit", 1))) }
+    fun say(vararg s: String) = s.map { Node(null, it) }
+    Memory().let { m -> val g = Signals(m)
+        for (s in 0..60) g.frame(s * 1000L, say("Zone offer wait", if (s < 40) "1-6 min" else "[icon] 2-12 min", "You\u2019re in a good place to wait for offers"))
+        check("zone wait spans: ${m.signals.values}", m.signals.values.filter { it.kind == "zone_wait" }.map { listOf(it.value, it.from, it.to) }.let { it[0] == listOf("1-6", 0L, 39_000L) && it[1][0] == "2-12" && it.size == 2 })
+        check("good place", m.signals.values.any { it.kind == "place" && it.value == "good" }) }
+    check("peak pay", Signals.read(say("+$2.00/order until 12:40 AM"))["peak_pay"] == "$2.00 until 12:40 AM")
+    check("promos", Signals.read(say("Now - 4:59am \u2022 Peak Pay", "$1 added to every delivery", "Now - Today, 12:40am \u2022 Peak Pay", "$1 added to every delivery", "Tomorrow, 5pm \u2022 Peak Pay", "$3 added to every delivery"))["peak_pay_promos"] == "$1 until 4:59am + $1 until 12:40am")
+    val list = (1..12).map { PastOffer("Store $it", "Dec ${20 - it}", if (it % 3 == 0) "Accepted" else "Declined") }
+    check("history joins", History.join(History.join(listOf(list.subList(0, 5)), list.subList(3, 8)), list.subList(6, 12)) == listOf(list))
+    check("history gap stays apart, then closes", History.join(listOf(list.subList(0, 4)), list.subList(7, 12)).size == 2 && History.join(listOf(list.subList(0, 4), list.subList(7, 12)), list.subList(2, 9)) == listOf(list))
+    check("cut-off line skipped", History.read(say("Dec 20 \u2022 Timed out", "Diner", "Dec 20 \u2022 Declined", "Cafe", "Close")) == listOf(PastOffer("Diner", "Dec 20", "Declined")))
+    check("offer map labels", OfferReader.read(say("Very busy", "+$1", "Decline", "$13.45", "2 stops (11.7 mi) \u2022 25 min", "Test Diner", "1 Main St, Town, 12345 NY"))?.let { it.mapLabels == listOf("Very busy", "+$1") && it.payCents == 1345 } == true)
+    check("photo screen named", Catalog.name(say("Close", "1 of 1")) == "Photo, full screen")
     check("charging column", GpsCsv.from("lat,lon,provider,timestamp_ms,battery_charging")!!.point("1,2,gps,5,true")?.charging == true)
     GpsAlarm().let { a -> val m = 60_000L; fun s(now: Long, last: Long, dash: Boolean = true, hide: Boolean = false, seen: Long = now) = a.check(now, dash, seen, last, hide)
         check("quiet at first", s(100 * m, 0) == GpsAlarm.State(false, false))

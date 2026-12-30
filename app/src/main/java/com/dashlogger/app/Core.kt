@@ -50,6 +50,8 @@ data class Offer(
     val idleSince: Long? = null,
     val idleFrom: String? = null,
     val zoneWait: String? = null,
+    /** Demand shown on the offer's map, such as "Very busy" and "+$1". */
+    val mapLabels: List<String> = emptyList(),
 )
 
 /** The "Are you sure you want to decline?" pop-up. */
@@ -67,6 +69,7 @@ object OfferReader {
     private val PERCENT = Regex("""^\d{1,3}%$""")
     private val PIN = Regex("""^\d+[A-Za-z]?\s+[A-Za-z]""")
     private val ORDER_ITEMS = Regex("""^Pick up \d+ orders? \((\d+) items?\)$""", RegexOption.IGNORE_CASE)
+    private val MAP_LABEL = Regex("""^\+\$\d[\d.]*$|^(very |usually )?busy$""", RegexOption.IGNORE_CASE)
     private const val OFFER_ID = "assignment_id_text"
 
     /** Returns the offer on screen, or null when this is not an offer screen. */
@@ -98,6 +101,7 @@ object OfferReader {
             pins = nodes.take(maxOf(0, nodes.indexOfFirst { it.label.equals("Decline", true) }))
                 .map { it.label }.filter { PIN.containsMatchIn(it) }.distinct(),
             itemCount = nodes.mapNotNull { ORDER_ITEMS.find(it.label)?.groupValues?.get(1)?.toIntOrNull() }.takeIf { it.isNotEmpty() }?.sum(),
+            mapLabels = nodes.map { it.label }.filter { MAP_LABEL.matches(it) }.distinct(),
             badge = nodes.firstOrNull { it.label.startsWith("[icon] High pay") }?.label?.removePrefix("[icon] "),
         )
         if (byLayout) {
@@ -166,12 +170,16 @@ interface Sink {
     fun accepted(offerStartedMs: Long) {}
     fun finalPay(offerStartedMs: Long, pay: FinalPay) {}
     fun earned(atMs: Long, page: DashPage, index: Int, row: Earned) {}
+    fun signal(signal: Signal) {}
+    fun history(viewedMs: Long, tab: String, parts: List<List<PastOffer>>) {}
 }
 
 /** Turns a stream of screens into separate offers, plus the screens around each one. */
 class Tracker(private val sink: Sink) {
     private val trips = Trips(sink)
     private val earnings = Earnings(sink)
+    private val signals = Signals(sink)
+    private val history = History(sink)
     private val past = ArrayList<Live>()
 
     /** When on, screens and taps away from offers are saved too. */
@@ -214,9 +222,14 @@ class Tracker(private val sink: Sink) {
         val listed = if (OfferReader.isItemList(nodes)) cur ?: recent?.takeIf { now <= it.expires() }?.also { reopen(it) } else null
         if (listed != null) {
             visible(listed, now, nodes, "offer_items")
-            val had = listed.items.size
-            for (i in Trips.offerItems(nodes)) listed.items[i.name] = i
-            if (listed.items.size > had) sink.items(listed.started, listed.started, null, listed.items.values.toList())
+            val had = listed.items.toMap()
+            for (i in Trips.offerItems(nodes)) {
+                // The same item with different options is a different item. One without options may just be cut off at the edge.
+                if (i.note != null) listed.items.remove(i.name)
+                else if (listed.items.keys.any { it.startsWith(i.name + "\n") }) continue
+                listed.items[if (i.note == null) i.name else i.name + "\n" + i.note] = i
+            }
+            if (listed.items != had) sink.items(listed.started, listed.started, null, listed.items.values.toList())
             return
         }
         val prompt = OfferReader.declinePrompt(nodes)
@@ -279,6 +292,8 @@ class Tracker(private val sink: Sink) {
         }
         val r = recent?.takeIf { inAfterWindow(now) }
         earnings.frame(now, nodes)
+        signals.frame(now, nodes)
+        history.frame(now, nodes)
         for (id in trips.frame(now, nodes)) past.firstOrNull { it.started == id }?.let { o ->
             if (o.offer.outcomeGuess != "accepted") {
                 o.offer = o.offer.copy(outcomeGuess = "accepted")
@@ -425,6 +440,7 @@ class Tracker(private val sink: Sink) {
             pins = (a.pins + b.pins).distinct(),
             itemCount = listOfNotNull(a.itemCount, b.itemCount).maxOrNull(),
             badge = a.badge ?: b.badge,
+            mapLabels = (a.mapLabels + b.mapLabels).distinct(),
         )
 
         private val DIGITS = Regex("\\d+")

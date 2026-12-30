@@ -15,6 +15,8 @@ class Job(
     val offer: Row?, val stops: List<Row>, val people: Map<String, String>, val notes: Map<String, Row>, val items: List<Row>,
     val messages: List<Row>, val tips: List<Row>, val earning: Row?, val earlier: Row?, val nextOfferMs: Long?, val trip: Trip?,
     val visits: Map<String, Int>, val screens: Int, val taps: Int,
+    /** Drop-offs checked against the map: true if at an apartment building. */
+    val apartments: Map<String, Boolean> = emptyMap(),
 )
 
 /** Lays every job out the same way: same sections, same labels, same order. */
@@ -108,6 +110,9 @@ object Detail {
             Field("Time driving", spent(Doing.DRIVING), true),
             Field("Time on foot", spent(Doing.ON_FOOT), true),
             Field("Time waiting, in the car or a store", spent(Doing.WAITING), true),
+            Field("Stopped at traffic lights", split?.takeIf { j.trip.mapped }?.lights?.let { l ->
+                if (l.isEmpty()) "None" else length(l.sumOf { it.seconds } * 1000L) + (if (l.size == 1) ", 1 stop" else ", ${l.size} stops") +
+                    l.groupBy { it.light }.entries.joinToString("") { (n, s) -> "\n$n: ${length(s.sumOf { it.seconds } * 1000L)}" } } ?: if (refused) NA else null, true),
             Field("Unsure", split?.let { length(it.ms(Doing.UNSURE)) + it.miles(Doing.UNSURE).let { m -> if (m >= 0.05) ", " + mi(m) else "" } } ?: if (refused) NA else null, true),
             Field("Timeline", split?.moves?.joinToString("\n") { m -> "${time(m.from)}  ${m.doing.word}, ${length(m.to - m.from)}" +
                 (if (m.doing == Doing.DRIVING && m.meters >= 80) ", " + mi(m.meters / 1609.344) else "") } ?: if (refused) NA else null, true),
@@ -137,7 +142,7 @@ object Detail {
                 Field("Time at store", span(ms(s["arrived_ms"]), done ?: ms(s["unassigned_ms"])) ?: none, true),
                 Field("Compared with pickup time", (if (due != null && done != null) late(done - due) else null) ?: none, true),
                 Field("Number of items", s["item_count"] ?: none),
-                Field("Items", list.joinToString("\n") { "${it["count"]} x ${it["name"]}" }.ifEmpty { null } ?: none),
+                Field("Items", list.joinToString("\n") { (if (list.distinctBy { r -> r["part"] }.size > 1) "Order ${(it["part"]?.toIntOrNull() ?: 0) + 1}: " else "") + "${it["count"]} x ${it["name"]}" }.ifEmpty { null } ?: none),
                 Field("Customer requests", list.filter { it["request"] != null }.joinToString("\n") { "${it["name"]}: ${it["request"]}" }.ifEmpty { null } ?: none),
                 Field("Menu choices", list.mapNotNull { r -> choices(r)?.let { "${r["name"]}: $it" } }.joinToString("\n").ifEmpty { null } ?: none),
                 Field("Status", words(s["status"]) ?: none),
@@ -160,6 +165,7 @@ object Detail {
                 Field("Address", s["street"]),
                 Field("Apartment", s["unit"] ?: none),
                 Field("Building", s["building"] ?: none),
+                Field("Apartment building on the map", id?.let { j.apartments[it] }?.let { if (it) "Yes" else "No" } ?: none, true),
                 Field("Town", town(s["city"]) ?: none),
                 Field("Order from", clean(from?.get("store")) ?: none),
                 Field("How to hand off", s["handoff"] ?: none),

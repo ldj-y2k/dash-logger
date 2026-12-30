@@ -106,9 +106,11 @@ object Track {
         return Route(sum, 1 - missing.toDouble() / (to - from))
     }
 
-    fun distance(a: Point, b: Point): Double {
-        val p = Math.toRadians(a.lat); val q = Math.toRadians(b.lat)
-        val x = sq(Math.sin((q - p) / 2)) + Math.cos(p) * Math.cos(q) * sq(Math.sin(Math.toRadians(b.lon - a.lon) / 2))
+    fun distance(a: Point, b: Point) = distance(a.lat, a.lon, b.lat, b.lon)
+
+    fun distance(aLat: Double, aLon: Double, bLat: Double, bLon: Double): Double {
+        val p = Math.toRadians(aLat); val q = Math.toRadians(bLat)
+        val x = sq(Math.sin((q - p) / 2)) + Math.cos(p) * Math.cos(q) * sq(Math.sin(Math.toRadians(bLon - aLon) / 2))
         return 2 * 6_371_008.8 * Math.asin(Math.sqrt(x))
     }
     private fun sq(v: Double) = v * v

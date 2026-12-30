@@ -126,9 +126,10 @@ class MainActivity : Activity() {
 
     private fun gpsStatus(feed: GpsFeed): String {
         feed.problem?.let { return it }
-        if (feed.lastWrite == 0L) return "Connected. No points yet."
+        val map = Store.get(this).map?.let { "\nMap: ${it.summary}." } ?: ""
+        if (feed.lastWrite == 0L) return "Connected. No points yet.$map"
         val s = (System.currentTimeMillis() - feed.lastWrite) / 1000
-        return if (s < 45) "Recording. Last point ${Math.max(0, s)} s ago." else "Not recording. Last point ${time(feed.lastWrite)}."
+        return (if (s < 45) "Recording. Last point ${Math.max(0, s)} s ago." else "Not recording. Last point ${time(feed.lastWrite)}.") + map
     }
 
     private fun connectGps() {

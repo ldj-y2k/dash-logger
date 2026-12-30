@@ -22,11 +22,11 @@ class OfferRow(
 class DropRow(val id: Long, val street: String?, val unit: String?, val seconds: Long?, val difficulty: String?, val visits: Int)
 
 /** The app's own database. Nothing here leaves the phone unless you export it. */
-class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 11), Sink {
+class Store private constructor(context: Context) : SQLiteOpenHelper(context, "dash-logger.db", null, 12), Sink {
     /** All writes happen in order on one background thread. */
     val io = Executors.newSingleThreadExecutor()
 
-    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9 + Schema.V10 + Schema.V11).forEach { db.execSQL(it) } }
+    override fun onCreate(db: SQLiteDatabase) { (Schema.CREATE + Schema.V2 + Schema.V3 + Schema.V5 + Schema.V6 + Schema.V7 + Schema.V8 + Schema.V9 + Schema.V10 + Schema.V11 + Schema.V12).forEach { db.execSQL(it) } }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) Schema.V2.forEach { db.execSQL(it) }
         if (oldVersion < 3) Schema.V3.forEach { db.execSQL(it) }
@@ -37,6 +37,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         if (oldVersion < 9) Schema.V9.forEach { db.execSQL(it) }
         if (oldVersion < 10) Schema.V10.forEach { db.execSQL(it) }
         if (oldVersion < 11) Schema.V11.forEach { db.execSQL(it) }
+        if (oldVersion < 12) Schema.V12.forEach { db.execSQL(it) }
     }
 
     private val prefs = context.getSharedPreferences("store", Context.MODE_PRIVATE)
@@ -76,6 +77,11 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         val later = ArrayList<() -> Unit>()
         val stops = LinkedHashMap<Long, Stop>()
         val me = this
+        // Anything already recorded live is more exact than what saved screens can show.
+        fun none(table: String) = db.rawQuery("SELECT COUNT(*) FROM $table", null).use { it.moveToFirst(); it.getInt(0) } == 0
+        val newSignals = none("signals"); val newHistory = none("past_offers")
+        val signals = LinkedHashMap<Pair<String, Long>, Signal>()
+        val histories = LinkedHashMap<Pair<Long, String>, List<List<PastOffer>>>()
         val types = HashMap<String, LongArray>()
         val tracker = Tracker(object : Sink {
             override fun offer(startedMs: Long, lastSeenMs: Long, endedMs: Long?, endReason: String?, offer: Offer) {
@@ -88,6 +94,8 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             override fun message(atMs: Long, stopId: Long, who: String, support: Boolean, text: String) { later.add { me.message(atMs, stopId, who, support, text) } }
             override fun finalPay(offerStartedMs: Long, pay: FinalPay) { later.add { me.finalPay(offerStartedMs, pay) } }
             override fun earned(atMs: Long, page: DashPage, index: Int, row: Earned) { later.add { me.earned(atMs, page, index, row) } }
+            override fun signal(signal: Signal) { signals[signal.kind to signal.from] = signal }
+            override fun history(viewedMs: Long, tab: String, parts: List<List<PastOffer>>) { histories[viewedMs to tab] = parts }
         })
         tracker.everything = true
         for ((at, click, id) in events.sortedBy { it.first }) {
@@ -101,7 +109,17 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                     types.getOrPut(type) { longArrayOf(at, at, 0) }.let { it[1] = at; it[2]++ }
                 } }
         }
-        db.delete("screen_types", "first_ms >= ?", arrayOf(events.minOf { it.first }.toString()))
+        // Screens saved just before an offer repeat ones seen above, so they are named and counted but not followed.
+        val early = ArrayList<Pair<Long, Long>>()
+        db.rawQuery("SELECT id, at_ms FROM screens WHERE kind = 'before'", null).use { c -> while (c.moveToNext()) early.add(c.getLong(0) to c.getLong(1)) }
+        for ((id, at) in early) db.rawQuery("SELECT nodes FROM screens WHERE id = ?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) {
+                val type = Catalog.name(nodes(c.getString(0) ?: "[]"))
+                db.execSQL("UPDATE screens SET type = ? WHERE id = ?", arrayOf(type, id))
+                types.getOrPut(type) { longArrayOf(at, at, 0) }.let { it[0] = Math.min(it[0], at); it[1] = Math.max(it[1], at); it[2]++ }
+            }
+        }
+        db.delete("screen_types", "first_ms >= ?", arrayOf(minOf(events.minOf { it.first }, early.minOfOrNull { it.second } ?: Long.MAX_VALUE).toString()))
         for ((name, t) in types) db.execSQL("INSERT OR REPLACE INTO screen_types (name, first_ms, last_ms, count) VALUES (?, ?, ?, ?)", arrayOf(name, t[0], t[1], t[2]))
         // One offer that an older version logged as several becomes one again.
         val old = ArrayList<Long>()
@@ -119,12 +137,14 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         db.rawQuery("SELECT id FROM stops WHERE difficulty IS NULL AND id BETWEEN ? AND ?", span).use { c -> while (c.moveToNext()) oldStops.add(c.getLong(0)) }
         for (o in oldStops) if (o !in stops) {
             db.delete("stops", "id = ?", arrayOf(o.toString()))
-            for (t in listOf("people", "notes", "items")) db.delete(t, "stop_id = ?", arrayOf(o.toString()))
+            for (t in listOf("people", "notes", "items", "parts")) db.delete(t, "stop_id = ?", arrayOf(o.toString()))
         }
         // These join the same queue, ahead of nothing that depends on them.
         offers.forEach { (started, f) -> offer(started, f.last, f.ended, f.why, f.offer) }
         stops.values.forEach { stop(it) }
         later.forEach { it() }
+        if (newSignals) signals.values.forEach { signal(it) }
+        if (newHistory) histories.forEach { (k, v) -> history(k.first, k.second, v) }
     }
 
     private fun nodes(json: String): List<Node> {
@@ -133,7 +153,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             val o = list.getJSONObject(i)
             fun s(k: String) = if (o.has(k)) o.getString(k) else null
             Node(s("id"), s("t"), s("desc"), s("c"),
-                extra = listOf("box", "title", "pane", "checked").mapNotNull { k -> s(k)?.let { k to it } }.toMap())
+                extra = listOf("box", "title", "pane", "checked", "state", "selected").mapNotNull { k -> s(k)?.let { k to it } }.toMap())
         }
     }
 
@@ -181,7 +201,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                 put("returned_why", offer.returnedWhy)
                 put("idle_since_ms", offer.idleSince)
                 put("idle_from", offer.idleFrom)
-                put("zone_wait", offer.zoneWait)
+                put("zone_wait", offer.zoneWait); put("map_labels", offer.mapLabels.joinToString("; ").ifEmpty { null })
             }
             db.update("offers", v, "started_ms = ?", arrayOf(startedMs.toString()))
         }
@@ -254,13 +274,28 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         db.insertWithOnConflict("people", null, ContentValues().apply { put("stop_id", stopId); put("name", name) }, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    /** [key] is the pickup, or the offer itself when the list was opened before accepting. */
+    /** [key] is the pickup, or the offer itself when the list was opened before accepting. A pickup can hold orders for several customers. */
     override fun items(key: Long, offerStartedMs: Long, customer: String?, items: List<Item>) = write { db ->
-        db.delete("items", "stop_id = ?", arrayOf(key.toString()))
+        val known = HashMap<String?, Int>()
+        db.rawQuery("SELECT name, part FROM parts WHERE stop_id = ?", arrayOf(key.toString())).use { c -> while (c.moveToNext()) known[c.getString(0)] = c.getInt(1) }
+        val part = known[customer] ?: if (customer == null) 0 else known.size
+        if (customer != null) db.insertWithOnConflict("parts", null, ContentValues().apply { put("stop_id", key); put("part", part); put("name", customer) }, SQLiteDatabase.CONFLICT_REPLACE)
+        db.execSQL("DELETE FROM items WHERE stop_id = ? AND part = ?", arrayOf(key, part))
         for (i in items) db.insert("items", null, ContentValues().apply {
-            put("stop_id", key); put("offer_started_ms", offerStartedMs); put("name", i.name); put("count", i.count); put("note", i.note); put("request", i.request)
+            put("stop_id", key); put("offer_started_ms", offerStartedMs); put("name", i.name); put("count", i.count); put("note", i.note); put("request", i.request); put("part", part)
         })
-        if (customer != null) person(db, key, customer)
+        if (customer != null && part == 0) person(db, key, customer)
+    }
+
+    override fun signal(signal: Signal) = write { db ->
+        db.execSQL("INSERT OR REPLACE INTO signals VALUES (?, ?, ?, ?)", arrayOf<Any?>(signal.kind, signal.from, signal.to, signal.value))
+    }
+
+    override fun history(viewedMs: Long, tab: String, parts: List<List<PastOffer>>) = write { db ->
+        db.execSQL("DELETE FROM past_offers WHERE viewed_ms = ? AND tab = ?", arrayOf<Any?>(viewedMs, tab))
+        parts.forEachIndexed { p, rows -> rows.forEachIndexed { i, r ->
+            db.execSQL("INSERT INTO past_offers VALUES (?, ?, ?, ?, ?, ?, ?)", arrayOf<Any?>(viewedMs, tab, p, i, r.store, r.day, r.result))
+        } }
     }
 
     override fun message(atMs: Long, stopId: Long, who: String, support: Boolean, text: String) = write { db ->
@@ -364,7 +399,8 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
                 val b = if (stops.any { it["status"] == "open" }) null else stops.mapNotNull { (if (it["kind"] == "dropoff") it["done_ms"] else it["unassigned_ms"])?.toLongOrNull() }.maxOrNull()
                 b?.let { trip(a, it) }
             },
-            visits, count("SELECT id FROM screens", id, stops), count("SELECT id FROM clicks", id, stops))
+            visits, count("SELECT id FROM screens", id, stops), count("SELECT id FROM clicks", id, stops),
+            stops.mapNotNull { s -> atApartments(s["kind"], s["arrived_ms"]?.toLongOrNull(), s["done_ms"]?.toLongOrNull())?.let { s["id"]!! to it } }.toMap())
     }
 
     // Positions from GPSLogger.
@@ -390,6 +426,33 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         } finally { db.endTransaction() }
     }
 
+    /** The offline map, or null until a map file is found. */
+    val map: AreaMap? get() {
+        if (!mapRead) { areaMap = rows("SELECT text FROM map_file").firstOrNull()?.get("text")?.let { AreaMap.read(it) }; mapRead = true }
+        return areaMap
+    }
+    @Volatile private var areaMap: AreaMap? = null
+    @Volatile private var mapRead = false
+
+    /** Keeps a copy, so the map still works if the file goes away. False if it is not a map; the old one then stays. */
+    fun setMap(text: String): Boolean {
+        val m = AreaMap.read(text) ?: return false
+        writableDatabase.execSQL("INSERT OR REPLACE INTO map_file VALUES (1, ?, ?)", arrayOf<Any?>(text, System.currentTimeMillis()))
+        areaMap = m; mapRead = true
+        return true
+    }
+
+    /** Whether a drop-off was at a mapped apartment building. Null without a map or a good position. */
+    private fun atApartments(kind: String?, arrived: Long?, done: Long?): Boolean? {
+        val m = map ?: return null
+        if (kind != "dropoff" || arrived == null || done == null) return null
+        // The middle of the best positions taken while you were there.
+        val at = readableDatabase.rawQuery("SELECT lat, lon FROM points WHERE fix_ms BETWEEN ? AND ? AND provider != 'network' AND accuracy <= 20 ORDER BY accuracy LIMIT 15",
+            arrayOf("$arrived", "$done")).use { c -> val out = ArrayList<Pair<Double, Double>>(); while (c.moveToNext()) out.add(c.getDouble(0) to c.getDouble(1)); out }
+        if (at.size < 3) return null
+        return m.atApartments(at.map { it.first }.sorted()[at.size / 2], at.map { it.second }.sorted()[at.size / 2])
+    }
+
     fun trip(from: Long, to: Long): Trip {
         val points = readableDatabase.rawQuery("SELECT fix_ms, provider, lat, lon, accuracy, speed, charging FROM points WHERE fix_ms BETWEEN ? AND ? ORDER BY fix_ms", arrayOf("$from", "$to")).use { c ->
             val out = ArrayList<Point>()
@@ -399,7 +462,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         }
         val visits = rows("SELECT kind, arrived_ms, COALESCE(done_ms, unassigned_ms) AS left_ms FROM stops WHERE arrived_ms IS NOT NULL AND left_ms >= ? AND arrived_ms <= ?", "$from", "$to")
             .map { Visit(it["arrived_ms"]!!.toLong(), it["left_ms"]!!.toLong(), it["kind"] == "dropoff") }
-        return Trip(Track.route(points, from, to), Moves.split(points, visits, from, to))
+        return Trip(Track.route(points, from, to), Moves.split(points, visits, from, to, map), map != null)
     }
 
     private class Window(val offer: Long, val from: Long, val to: Long, val row: Row?)
@@ -565,7 +628,9 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
         file("stops.csv") { line ->
             line(Schema.STOP_HEADER)
             each(Schema.STOPS) { c ->
-                line(Format.csv(listOf(utc(c.getLong(0)), local(c.getLong(0), c.getInt(1))) + (0 until c.columnCount).map { text(c, it) }))
+                fun at(name: String) = c.getColumnIndex(name).let { if (it < 0 || c.isNull(it)) null else c.getLong(it) }
+                line(Format.csv(listOf(utc(c.getLong(0)), local(c.getLong(0), c.getInt(1))) + (0 until c.columnCount).map { text(c, it) } +
+                    atApartments(c.getString(c.getColumnIndex("kind")), at("arrived_ms"), at("done_ms"))?.let { if (it) 1 else 0 }))
             }
         }
         for ((name, header, sql) in listOf(
@@ -573,7 +638,9 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             Triple("earnings.csv", Schema.EARNINGS.substringAfter("SELECT ").substringBefore(" FROM").replace(", ", ","), Schema.EARNINGS),
             Triple("tips.csv", "source,offer_started_ms,dash,position,store,cents", Schema.TIPS),
             Triple("screen_types.csv", "name,count,first_ms,last_ms", Schema.TYPES),
-            Triple("items.csv", "stop_id,offer_started_ms,name,count,request,note", Schema.ITEMS),
+            Triple("items.csv", "stop_id,offer_started_ms,name,count,request,note,order_part,customer_id", Schema.ITEMS),
+            Triple("signals.csv", "kind,from_ms,to_ms,value", Schema.SIGNALS),
+            Triple("past_offers.csv", "viewed_ms,tab,part,position,store,day,result", Schema.PAST),
         )) file(name) { line ->
             line(header)
             each(sql) { c -> line(Format.csv((0 until c.columnCount).map { text(c, it) })) }
@@ -586,20 +653,22 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
             line(header)
             each(sql) { c -> line(Format.csv(listOf(utc(c.getLong(0))) + (0 until c.columnCount).map { text(c, it) })) }
         }
-        val moves = ArrayList<String>()
+        val moves = ArrayList<String>(); val lights = ArrayList<String>()
         file("drives.csv") { line ->
             line("kind,offer_started_ms,from_ms,to_ms,miles_driven,miles_on_foot,miles_unsure,minutes_driving,minutes_on_foot,minutes_waiting,minutes_unsure," +
-                "share_recorded,miles_estimated,minutes_taken,minutes_estimated,pay_offered_cents,pay_final_cents,your_check")
+                "share_recorded,miles_estimated,minutes_taken,minutes_estimated,pay_offered_cents,pay_final_cents,your_check,light_stops,minutes_at_lights")
             fun f(v: Double?) = v?.let { String.format(Locale.US, "%.2f", it) }
             for (w in windows()) {
                 val t = trip(w.from, w.to); val s = t.split; val offer = w.offer.takeIf { it != 0L }
                 fun min(d: Doing) = f(s?.let { it.ms(d) / 60_000.0 })
                 line(Format.csv(listOf(if (offer == null) "between" else "order", offer, w.from, w.to, f(s?.miles(Doing.DRIVING)), f(s?.miles(Doing.ON_FOOT)), f(s?.miles(Doing.UNSURE)),
                     min(Doing.DRIVING), min(Doing.ON_FOOT), min(Doing.WAITING), min(Doing.UNSURE), f(t.route?.covered), w.row?.get("miles"),
-                    f((w.to - w.from) / 60_000.0), w.row?.get("minutes"), w.row?.get("pay_cents"), w.row?.get("final_cents"), offer?.let { check(it) })))
+                    f((w.to - w.from) / 60_000.0), w.row?.get("minutes"), w.row?.get("pay_cents"), w.row?.get("final_cents"), offer?.let { check(it) }, s?.takeIf { t.mapped }?.lights?.size, f(s?.takeIf { t.mapped }?.let { it.lights.sumOf { l -> l.seconds } / 60.0 }))))
+                s?.lights?.forEach { lights.add(Format.csv(listOf(it.from, it.seconds, it.light, offer))) }
                 s?.moves?.forEach { moves.add(Format.csv(listOf(it.from, it.to, it.doing.word, Math.round(it.meters), offer))) }
             }
         }
+        file("lights.csv") { line -> line("from_ms,seconds,light,offer_started_ms"); lights.forEach(line) }
         file("moves.csv") { line -> line("from_ms,to_ms,doing,meters,offer_started_ms"); moves.forEach(line) }
         file("locations.csv") { line ->
             line("fix_utc,fix_ms,provider,lat,lon,accuracy,speed,bearing,altitude,charging,read_ms")
@@ -631,7 +700,7 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "d
     companion object {
         private const val RESUME_MS = 3 * 3_600_000L
         /** Raise this when the reader improves, so saved screens are read again. */
-        private const val READER = 9
+        private const val READER = 10
         @Volatile private var instance: Store? = null
         fun get(context: Context): Store = instance ?: synchronized(this) {
             instance ?: Store(context.applicationContext).also { instance = it }
